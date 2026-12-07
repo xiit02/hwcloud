@@ -166,7 +166,7 @@ go test -count=1 ./cmd/... ./internal/...
 
 ## 社区与致谢
 
-感谢 **[LINUX DO](https://linux.do)**（https://linux.do）开源技术社区与各位佬友的支持和交流。
+感谢 **[LINUX DO](https://linux.do)** 开源技术社区与各位佬友的支持和交流，欢迎访问：[https://linux.do](https://linux.do)
 
 ---
 
