@@ -1,0 +1,29 @@
+# Runtime state, credentials & logs (NEVER commit!)
+accounts/
+state/
+logs/
+data/*.local*
+_probe/
+_cdp_profiles/
+
+# Build & packaging outputs
+dist/
+bin/
+cloudgrow-win/
+cloudgrow-win-test/
+cloudgrow-data/
+*.exe
+*.zip
+*.tar.gz
+*.log
+*.db
+*.bak
+
+# Temporary toolchains & IDE
+_gosdk/
+_gocache/
+_gopath/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

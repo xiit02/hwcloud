@@ -1,0 +1,24 @@
+services:
+  cloudgrow:
+    # 方式一：本地源码直接构建（首次构建约 2-3 分钟）
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 国内服务器构建可取消下面两行注释启用国内镜像加速：
+        # USE_CN_MIRROR: "1"
+        # GOPROXY: "https://goproxy.cn,direct"
+        USE_CN_MIRROR: "0"
+    # 方式二：拉取预构建镜像（将上方 build: 块注释后取消下行注释）：
+    # image: ghcr.io/xiit02/hwcloud:latest
+    container_name: cloudgrow
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "8899:8899"
+    environment:
+      - TZ=Asia/Shanghai
+      - CLOUDGROW_HOME=/data
+      - CLOUDGROW_ADDR=0.0.0.0:8899
+    volumes:
+      - ./cloudgrow-data:/data
