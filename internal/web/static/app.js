@@ -67,6 +67,11 @@
         throw new Error(data.error);
       }
       return data;
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || /signal is aborted/i.test(String(err.message || '')))) {
+        throw new Error('请求超时，后台操作可能仍在执行，请查看「运行日志」或稍后重试');
+      }
+      throw err;
     } finally {
       clearTimeout(timeout);
     }
@@ -975,6 +980,11 @@
   }
 
   function openGitCodeModal(acc) {
+    const plat = (state.overview && state.overview.app && state.overview.app.platform) || '';
+    const isLinux = plat.startsWith('linux/');
+    const vncBtn = isLinux
+      ? '<a class="btn btn-secondary btn-sm" href="/vnc/" target="_blank" rel="noopener">打开远程桌面 (noVNC)</a>'
+      : '';
     openModal('GitCode 账号与绑定管理', `
       <p class="muted-text" style="margin:0 0 12px">存一份账密，会话失效时自动重登，提 Issue / Star 就不会断</p>
       <div id="gcBindBox">${renderBindBanner(acc.gitcode_bind_state, acc.gitcode_bind_msg, acc.gitcode_user)}</div>
@@ -993,6 +1003,7 @@
       <div id="gcActionMsg" class="inline-alert info hidden"></div>
       <div class="btn-group">
         <button type="button" id="gcSaveLoginBtn" class="btn btn-primary">保存并登录</button>
+        ${vncBtn}
         <button type="button" id="gcCloseBtn" class="btn btn-ghost">关闭</button>
       </div>
     `);
@@ -1031,7 +1042,9 @@
       const password = $('gcPassInput').value;
       const msgEl = $('gcActionMsg');
       msgEl.className = 'inline-alert info';
-      msgEl.textContent = '正在验证并登录 GitCode（若触发滑块请在弹出的 Chrome 中完成）…';
+      msgEl.textContent = isLinux
+        ? '正在验证并登录 GitCode（若触发滑块，请点下方「打开远程桌面 (noVNC)」查看并完成）…'
+        : '正在验证并登录 GitCode（若触发滑块请在弹出的 Chrome 中完成）…';
       msgEl.classList.remove('hidden');
       $('gcSaveLoginBtn').disabled = true;
       try {

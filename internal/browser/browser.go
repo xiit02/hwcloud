@@ -60,12 +60,16 @@ func InstallDriverTo(dir string) error {
 func defaultBrowserArgs() []string {
 	args := []string{"--disable-blink-features=AutomationControlled"}
 	if runtime.GOOS == "linux" {
-		// Linux / Docker 容器常以 root 或小 /dev/shm 运行，必须关闭沙箱并禁用 /dev/shm 防止 Chromium 崩溃。
+		// Linux / Docker 容器常以 root、小 /dev/shm 且无硬件 GPU 的 Xvfb 运行：
+		// 关闭沙箱、禁用 /dev/shm 与 GPU 合成，避免虚拟桌面出现大块白屏或启动卡顿。
 		args = append(args,
 			"--no-sandbox",
 			"--disable-setuid-sandbox",
 			"--disable-dev-shm-usage",
+			"--disable-gpu",
 			"--disable-gpu-sandbox",
+			"--window-size=1280,820",
+			"--window-position=40,20",
 		)
 	}
 	return args

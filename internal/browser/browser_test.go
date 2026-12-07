@@ -14,7 +14,7 @@ func TestDefaultBrowserArgsAndEnvOverride(t *testing.T) {
 		t.Fatalf("missing anti-automation flag in args: %v", args)
 	}
 	if runtime.GOOS == "linux" {
-		for _, want := range []string{"--no-sandbox", "--disable-dev-shm-usage"} {
+		for _, want := range []string{"--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"} {
 			if !slices.Contains(args, want) {
 				t.Fatalf("linux args must include %s, got %v", want, args)
 			}

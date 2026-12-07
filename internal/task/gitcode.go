@@ -46,7 +46,10 @@ func LoginGitCode(timeoutSec int) (map[string]any, error) {
 			return nil, err
 		}
 	}
-	if _, err := page.Goto("https://gitcode.com/login", playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateDomcontentloaded}); err != nil {
+	if _, err := page.Goto("https://gitcode.com/login", playwright.PageGotoOptions{
+		WaitUntil: playwright.WaitUntilStateCommit,
+		Timeout:   playwright.Float(60000),
+	}); err != nil {
 		return nil, err
 	}
 	fmt.Println("[*] 请登录你已绑定华为云账号的 GitCode 账号（首次使用需先在实践中心完成绑定）。")
@@ -1029,13 +1032,26 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 		}
 	}
 
-	if _, err := page.Goto("https://gitcode.com/login",
-		playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateDomcontentloaded}); err != nil {
-		return nil, err
+	// 海外服务器加载 GitCode 国内静态脚本可能较慢：先按 commit 放行并给足 60 秒，
+	// 失败时自动重试一次，再由下方轮询等待 Vue 登录标签渲染完成。
+	var gotoErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, gotoErr = page.Goto("https://gitcode.com/login", playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateCommit,
+			Timeout:   playwright.Float(60000),
+		}); gotoErr == nil {
+			break
+		}
+		if attempt == 1 {
+			fmt.Printf("[!] 首次打开 GitCode 登录页超时，2 秒后重试：%v\n", gotoErr)
+			page.WaitForTimeout(2000)
+		}
 	}
-	// 页面是 Vue 应用，DOM 里 login-tab 要等 JS 渲染完才出现，
-	// 实测 3 秒不够（偶发拿不到 tab），这里等到元素真正出现为止。
-	for i := 0; i < 20; i++ {
+	if gotoErr != nil {
+		return nil, gotoErr
+	}
+	// 页面是 Vue 应用，DOM 里 login-tab 要等 JS 渲染完才出现，最多等待 20 秒。
+	for i := 0; i < 40; i++ {
 		if n, err := page.Locator(".login-tab").Count(); err == nil && n > 0 {
 			break
 		}

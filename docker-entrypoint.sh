@@ -11,8 +11,8 @@ mkdir -p "${CLOUDGROW_HOME}/accounts" "${CLOUDGROW_HOME}/state" "${CLOUDGROW_HOM
 # 清理容器异常重启残留的 X11 锁文件
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
 
-# 启动虚拟桌面（供 noVNC 扫码登录及有头浏览器任务使用）
-Xvfb "${DISPLAY}" -screen 0 1440x900x24 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
+# 启动虚拟桌面（供 noVNC 扫码登录及有头浏览器任务使用；不启用 GLX 避免无显卡容器白屏）
+Xvfb "${DISPLAY}" -screen 0 1440x900x24 -ac +render -noreset >/tmp/xvfb.log 2>&1 &
 sleep 1
 
 fluxbox >/tmp/fluxbox.log 2>&1 &

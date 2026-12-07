@@ -5477,13 +5477,20 @@ func (s *Server) handleGitCodeBindState(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// HohStatus 要读华为云会话，必须包在 withAccount 里切到对应账号目录
+	// HohStatus 要读华为云会话，必须包在 withAccountTry 里切到对应账号目录；
+	// 若当前账号正在登录或执行任务，立即提示而不是阻塞到前端超时。
 	var res map[string]any
 	var err error
-	s.withAccount(id, func() any {
+	if !s.withAccountTry(id, func() any {
 		res, err = task.HohStatus()
 		return nil
-	})
+	}) {
+		writeJSON(w, map[string]any{
+			"state": "unknown",
+			"msg":   "当前账号正在执行登录或任务，请稍候完成后再查询绑定状态",
+		})
+		return
+	}
 
 	now := time.Now().Format("2006-01-02 15:04:05")
 
