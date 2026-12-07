@@ -1761,8 +1761,8 @@ func (s *Server) notifyJobDone(n *jobNotify) {
 	}
 
 	cfg := currentPushConfig()
-	if cfg == nil || (!cfg.barkOn() && !cfg.pushPlusOn()) {
-		svcLog("[推送] 跳过「%s」通知：尚未启用 Bark 或 PushPlus 通道", n.Label)
+	if cfg == nil || !cfg.anyChannelOn() {
+		svcLog("[推送] 跳过「%s」通知：尚未启用任何推送通道", n.Label)
 		return
 	}
 
@@ -1804,7 +1804,7 @@ func (s *Server) notifyJobDone(n *jobNotify) {
 			svcLog("[推送] Bark 已发送（%s）：%s | %s", evLabel, bp.Title, bp.Subtitle)
 		}
 	}
-	if !cfg.pushPlusOn() {
+	if !cfg.pushPlusOn() && !cfg.anyExtraChannelOn() {
 		return
 	}
 
@@ -1870,11 +1870,15 @@ func (s *Server) notifyJobDone(n *jobNotify) {
 			}
 		}
 	}
-	if err := sendPushPlus(cfg.effectivePushPlusToken(), title, b.String(), cfg.Topic); err != nil {
-		svcLog("[推送] PushPlus 发送失败（%s）：%v", evLabel, err)
-		return
+	bodyText := b.String()
+	if cfg.pushPlusOn() {
+		if err := sendPushPlus(cfg.effectivePushPlusToken(), title, bodyText, cfg.Topic); err != nil {
+			svcLog("[推送] PushPlus 发送失败（%s）：%v", evLabel, err)
+		} else {
+			svcLog("[推送] PushPlus 已发送（%s）：%s", evLabel, title)
+		}
 	}
-	svcLog("[推送] PushPlus 已发送（%s）：%s", evLabel, title)
+	s.dispatchExtraChannels(cfg, evLabel, title, bodyText, event == "task_fail")
 }
 
 // pushWorthyTask 判断某类任务结束后是否值得推送。

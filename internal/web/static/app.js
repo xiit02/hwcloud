@@ -12,6 +12,8 @@
     logFilter: 'all',
     logSearch: '',
     logAutoScroll: true,
+    selectedPushChannel: 'feishu',
+    pushChannelAutoPicked: false,
     nextKeepaliveAtMs: 0,
     pollTimer: null,
     tickTimer: null,
@@ -169,7 +171,7 @@
     accounts: '多账号 Chrome 持久化 Profile 隔离与 SSO 会话管理',
     pipeline: '日常、周常与月度展览馆任务进度及单步重跑调试',
     scheduler: '专为云电脑挂机设计 · 统一串行巡航，自动防重与补漏',
-    push: 'Bark (iOS) 与 PushPlus (微信) 双通道独立告警配置',
+    push: '飞书 · 邮箱 SMTP · 钉钉 · 企业微信 · Telegram · Bark · PushPlus 多通道独立告警配置',
     logs: '结构化运行终端 · 按任务阶段与通道快速筛选排查',
   };
 
@@ -442,19 +444,33 @@
       // KPI 3: Daily & Periodic progress
       renderPeriodicSummaries(ov);
 
-      // KPI 4: Bark / Push
+      // KPI 4: Multi-Channel Push
       const push = ov.push || {};
       const pushBadge = $('kpiPushBadge');
+      const activeChs = Array.isArray(push.active_channels) ? push.active_channels : [];
       if (push.configured && push.enabled) {
-        setTextIfChanged(pushBadge, push.kind === 'both'
-          ? 'Bark + PushPlus'
-          : (push.kind === 'bark' ? 'Bark 已启用' : 'PushPlus 已启用'));
+        let badgeTxt = '已启用';
+        if (activeChs.length === 1) {
+          badgeTxt = `${activeChs[0]} 已启用`;
+        } else if (activeChs.length === 2) {
+          badgeTxt = `${activeChs[0]} + ${activeChs[1]}`;
+        } else if (activeChs.length > 2) {
+          badgeTxt = `已启用 ${activeChs.length} 个通道`;
+        } else if (push.kind === 'both') {
+          badgeTxt = 'Bark + PushPlus';
+        } else if (push.kind === 'bark') {
+          badgeTxt = 'Bark 已启用';
+        } else if (push.kind === 'pushplus') {
+          badgeTxt = 'PushPlus 已启用';
+        }
+        setTextIfChanged(pushBadge, badgeTxt);
         if (pushBadge.className !== 'badge-lg badge-violet') pushBadge.className = 'badge-lg badge-violet';
-        setTextIfChanged($('kpiPushSub'), `${push.token_masked || '已配置'} · 任务战报 & 掉线告警`);
+        const subPrefix = activeChs.length > 0 ? activeChs.join(' · ') : (push.token_masked || '已配置');
+        setTextIfChanged($('kpiPushSub'), `${subPrefix} · 任务战报 & 掉线告警`);
       } else {
         setTextIfChanged(pushBadge, '未启用');
         if (pushBadge.className !== 'badge-lg badge-muted') pushBadge.className = 'badge-lg badge-muted';
-        setTextIfChanged($('kpiPushSub'), '前往「通知推送」填写 Key 或 Token');
+        setTextIfChanged($('kpiPushSub'), '前往「通知推送」配置飞书、邮箱等通道');
       }
 
       const steps = ov.pipeline || [];
@@ -1263,7 +1279,82 @@
     };
   });
 
-  // ===== Push Config (Bark & PushPlus Separated) =====
+  // ===== Push Config (Scheme A: Multi-Channel Split View) =====
+  const PUSH_CHANNELS = ['feishu', 'email', 'dingtalk', 'wecom', 'telegram', 'bark', 'pushplus'];
+  const EMAIL_PRESETS = {
+    qq: { host: 'smtp.qq.com', port: 465, ssl_mode: 'ssl' },
+    '163': { host: 'smtp.163.com', port: 465, ssl_mode: 'ssl' },
+    gmail: { host: 'smtp.gmail.com', port: 465, ssl_mode: 'ssl' },
+    outlook: { host: 'smtp.office365.com', port: 587, ssl_mode: 'starttls' },
+  };
+
+  function selectPushChannel(ch) {
+    if (!PUSH_CHANNELS.includes(ch)) ch = 'feishu';
+    state.selectedPushChannel = ch;
+    document.querySelectorAll('#pushChannelList .channel-item').forEach((btn) => {
+      const active = btn.dataset.pushCh === ch;
+      btn.classList.toggle('selected', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    PUSH_CHANNELS.forEach((id) => {
+      const panel = $('pushPanel-' + id);
+      if (panel) panel.classList.toggle('hidden', id !== ch);
+    });
+  }
+
+  document.querySelectorAll('#pushChannelList .channel-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.pushChannelAutoPicked = true;
+      selectPushChannel(btn.dataset.pushCh);
+    });
+  });
+
+  function setChannelStatusBadges(ch, detailBadgeId, configured, enabled) {
+    const label = configured ? (enabled ? '已启用' : '已配置') : '未配置';
+    const detailLabel = configured ? (enabled ? '已启用' : '已配置(暂停)') : '未配置';
+    const listCls = 'badge ' + (configured && enabled ? 'badge-emerald' : (configured ? 'badge-cyan' : 'badge-muted'));
+    const detailCls = 'badge ' + (configured && enabled ? 'badge-emerald' : (configured ? 'badge-cyan' : 'badge-muted'));
+    const listEl = $('listBadge-' + ch);
+    if (listEl) {
+      listEl.textContent = label;
+      listEl.className = listCls;
+    }
+    const detailEl = $(detailBadgeId);
+    if (detailEl) {
+      detailEl.textContent = detailLabel;
+      detailEl.className = detailCls;
+    }
+  }
+
+  function applyEmailPreset(presetKey, force) {
+    const p = EMAIL_PRESETS[presetKey];
+    if (!p) return;
+    if (force || !$('emailHostInput').value.trim()) {
+      $('emailHostInput').value = p.host;
+      $('emailPortInput').value = String(p.port);
+      $('emailSslModeSelect').value = p.ssl_mode;
+    }
+  }
+
+  if ($('emailPresetSelect')) {
+    $('emailPresetSelect').addEventListener('change', () => {
+      applyEmailPreset($('emailPresetSelect').value, true);
+    });
+  }
+  if ($('emailSslModeSelect')) {
+    $('emailSslModeSelect').addEventListener('change', () => {
+      const mode = $('emailSslModeSelect').value;
+      const curPort = Number($('emailPortInput').value);
+      if (mode === 'ssl' && (!curPort || curPort === 587 || curPort === 25)) {
+        $('emailPortInput').value = '465';
+      } else if (mode === 'starttls' && (!curPort || curPort === 465 || curPort === 25)) {
+        $('emailPortInput').value = '587';
+      } else if (mode === 'none' && (!curPort || curPort === 465 || curPort === 587)) {
+        $('emailPortInput').value = '25';
+      }
+    });
+  }
+
   function readPushEventsPayload() {
     return {
       task_done: $('pushEventDoneCheck').checked,
@@ -1272,36 +1363,258 @@
     };
   }
 
+  async function runPushTest(btnId, channel, defaultOkMsg) {
+    const btn = $(btnId);
+    const origTxt = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '发送中…';
+    }
+    try {
+      const res = await api('/api/pushplus/test', { method: 'POST', body: JSON.stringify({ channel }) });
+      if (res.error) return toast(res.error, 'err');
+      toast(res.msg || defaultOkMsg, 'ok');
+    } catch (e) {
+      toast('测试推送失败：' + e.message, 'err');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origTxt;
+      }
+    }
+  }
+
   async function loadPushConfig() {
     try {
       const res = await api('/api/pushplus');
+      const feishu = res.feishu || {};
+      const email = res.email || {};
+      const ding = res.dingtalk || {};
+      const wecom = res.wecom || {};
+      const tg = res.telegram || {};
       const bark = res.bark || {};
       const pp = res.pushplus || {};
       const ev = res.events || {};
 
+      // Summary badge in left list header
+      const activeCount = Number(res.active_count || 0);
+      const sumBadge = $('pushActiveSummaryBadge');
+      if (sumBadge) {
+        sumBadge.textContent = activeCount > 0 ? `已启用 ${activeCount} 个` : '未启用';
+        sumBadge.className = 'badge ' + (activeCount > 0 ? 'badge-emerald' : 'badge-muted');
+      }
+
+      // Feishu
+      $('feishuEnabledCheck').checked = !!feishu.enabled;
+      $('feishuMsgTypeSelect').value = feishu.msg_type === 'text' ? 'text' : 'card';
+      $('feishuWebhookHint').textContent = feishu.has_webhook
+        ? `当前地址：${feishu.webhook_masked}（留空保存保留原地址）`
+        : '当前地址：尚未配置';
+      $('feishuSecretHint').textContent = feishu.has_secret
+        ? '当前状态：已配置签名校验密钥（留空保留原密钥）'
+        : '未开启签名校验';
+      $('feishuClearSecretWrap').classList.toggle('hidden', !feishu.has_secret);
+      $('feishuClearSecretCheck').checked = false;
+      setChannelStatusBadges('feishu', 'feishuStatusBadge', !!feishu.configured, !!feishu.enabled);
+
+      // Email SMTP
+      $('emailEnabledCheck').checked = !!email.enabled;
+      const presetVal = email.preset || (email.host ? 'custom' : 'qq');
+      $('emailPresetSelect').value = ['qq', '163', 'gmail', 'outlook', 'custom'].includes(presetVal) ? presetVal : 'custom';
+      $('emailHostInput').value = email.host || (EMAIL_PRESETS[presetVal] ? EMAIL_PRESETS[presetVal].host : '');
+      $('emailPortInput').value = String(email.port || (EMAIL_PRESETS[presetVal] ? EMAIL_PRESETS[presetVal].port : 465));
+      $('emailSslModeSelect').value = ['ssl', 'starttls', 'none'].includes(email.ssl_mode) ? email.ssl_mode : 'ssl';
+      $('emailUserInput').value = email.username || '';
+      $('emailToInput').value = email.to || '';
+      $('emailPassHint').textContent = email.has_password
+        ? '当前授权码：已保存（留空保存即保留原授权码）'
+        : '当前授权码：尚未配置（注意：不是邮箱登录密码）';
+      setChannelStatusBadges('email', 'emailStatusBadge', !!email.configured, !!email.enabled);
+
+      // DingTalk
+      $('dingEnabledCheck').checked = !!ding.enabled;
+      $('dingWebhookHint').textContent = ding.has_webhook
+        ? `当前地址：${ding.webhook_masked}（留空保存保留原地址）`
+        : '当前地址：尚未配置';
+      $('dingSecretHint').textContent = ding.has_secret
+        ? '当前状态：已配置加签密钥（留空保留原密钥）'
+        : '未配置加签密钥';
+      $('dingClearSecretWrap').classList.toggle('hidden', !ding.has_secret);
+      $('dingClearSecretCheck').checked = false;
+      setChannelStatusBadges('dingtalk', 'dingtalkStatusBadge', !!ding.configured, !!ding.enabled);
+
+      // WeCom
+      $('wecomEnabledCheck').checked = !!wecom.enabled;
+      $('wecomWebhookHint').textContent = wecom.has_webhook
+        ? `当前地址：${wecom.webhook_masked}（留空保存保留原地址）`
+        : '当前地址：尚未配置';
+      setChannelStatusBadges('wecom', 'wecomStatusBadge', !!wecom.configured, !!wecom.enabled);
+
+      // Telegram
+      $('tgEnabledCheck').checked = !!tg.enabled;
+      $('tgChatIdInput').value = tg.chat_id || '';
+      $('tgApiBaseInput').value = tg.api_base || 'https://api.telegram.org';
+      $('tgTokenHint').textContent = tg.has_token
+        ? `当前 Token：${tg.token_masked}（留空保存保留原 Token）`
+        : '当前 Token：尚未配置';
+      setChannelStatusBadges('telegram', 'telegramStatusBadge', !!tg.configured, !!tg.enabled);
+
+      // Bark
       $('barkEnabledCheck').checked = !!bark.enabled;
       $('barkServerInput').value = bark.server || 'https://api.day.app';
       $('barkKeyHint').textContent = bark.has_key
         ? `当前 Key：${bark.key_masked}（留空保存即保留原 Key）`
         : '当前 Key：尚未配置';
-      const barkBadge = $('barkStatusBadge');
-      barkBadge.textContent = bark.has_key ? (bark.enabled ? '已启用' : '已配置(暂停)') : '未配置';
-      barkBadge.className = 'badge ' + (bark.has_key && bark.enabled ? 'badge-emerald' : 'badge-muted');
+      setChannelStatusBadges('bark', 'barkStatusBadge', !!bark.has_key, !!bark.enabled);
 
+      // PushPlus
       $('ppEnabledCheck').checked = !!pp.enabled;
       $('ppTopicInput').value = pp.topic || '';
       $('ppTokenHint').textContent = pp.has_token
         ? `当前 Token：${pp.token_masked}（留空保存即保留原 Token）`
         : '当前 Token：尚未配置';
-      const ppBadge = $('ppStatusBadge');
-      ppBadge.textContent = pp.has_token ? (pp.enabled ? '已启用' : '已配置(暂停)') : '未配置';
-      ppBadge.className = 'badge ' + (pp.has_token && pp.enabled ? 'badge-emerald' : 'badge-muted');
+      setChannelStatusBadges('pushplus', 'ppStatusBadge', !!pp.has_token, !!pp.enabled);
 
+      // Global events
       $('pushEventDoneCheck').checked = !!ev.task_done;
       $('pushEventFailCheck').checked = !!ev.task_fail;
       $('pushEventExpiredCheck').checked = !!ev.login_expired;
+
+      // On first open, auto-select the first enabled channel (or default to feishu)
+      if (!state.pushChannelAutoPicked) {
+        state.pushChannelAutoPicked = true;
+        const channelStates = [
+          ['feishu', feishu.configured && feishu.enabled],
+          ['email', email.configured && email.enabled],
+          ['dingtalk', ding.configured && ding.enabled],
+          ['wecom', wecom.configured && wecom.enabled],
+          ['telegram', tg.configured && tg.enabled],
+          ['bark', bark.has_key && bark.enabled],
+          ['pushplus', pp.has_token && pp.enabled],
+        ];
+        const firstOn = channelStates.find((x) => x[1]);
+        selectPushChannel(firstOn ? firstOn[0] : 'feishu');
+      } else {
+        selectPushChannel(state.selectedPushChannel);
+      }
     } catch {}
   }
+
+  $('feishuForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/pushplus/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'feishu',
+        feishu: {
+          enabled: $('feishuEnabledCheck').checked,
+          webhook_url: $('feishuWebhookInput').value.trim(),
+          secret: $('feishuSecretInput').value.trim(),
+          clear_secret: $('feishuClearSecretCheck').checked,
+          msg_type: $('feishuMsgTypeSelect').value,
+        },
+        events: readPushEventsPayload(),
+      }),
+    });
+    if (res.error) return toast(res.error, 'err');
+    $('feishuWebhookInput').value = '';
+    $('feishuSecretInput').value = '';
+    toast('飞书配置已保存', 'ok');
+    await loadPushConfig();
+    await refreshOverview();
+  });
+
+  $('emailForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const portNum = parseInt($('emailPortInput').value, 10) || 465;
+    const res = await api('/api/pushplus/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'email',
+        email: {
+          enabled: $('emailEnabledCheck').checked,
+          preset: $('emailPresetSelect').value,
+          host: $('emailHostInput').value.trim(),
+          port: portNum,
+          ssl_mode: $('emailSslModeSelect').value,
+          username: $('emailUserInput').value.trim(),
+          password: $('emailPassInput').value.trim(),
+          to: $('emailToInput').value.trim(),
+        },
+        events: readPushEventsPayload(),
+      }),
+    });
+    if (res.error) return toast(res.error, 'err');
+    $('emailPassInput').value = '';
+    toast('邮箱 SMTP 配置已保存', 'ok');
+    await loadPushConfig();
+    await refreshOverview();
+  });
+
+  $('dingtalkForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/pushplus/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'dingtalk',
+        dingtalk: {
+          enabled: $('dingEnabledCheck').checked,
+          webhook_url: $('dingWebhookInput').value.trim(),
+          secret: $('dingSecretInput').value.trim(),
+          clear_secret: $('dingClearSecretCheck').checked,
+        },
+        events: readPushEventsPayload(),
+      }),
+    });
+    if (res.error) return toast(res.error, 'err');
+    $('dingWebhookInput').value = '';
+    $('dingSecretInput').value = '';
+    toast('钉钉配置已保存', 'ok');
+    await loadPushConfig();
+    await refreshOverview();
+  });
+
+  $('wecomForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/pushplus/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'wecom',
+        wecom: {
+          enabled: $('wecomEnabledCheck').checked,
+          webhook_url: $('wecomWebhookInput').value.trim(),
+        },
+        events: readPushEventsPayload(),
+      }),
+    });
+    if (res.error) return toast(res.error, 'err');
+    $('wecomWebhookInput').value = '';
+    toast('企业微信配置已保存', 'ok');
+    await loadPushConfig();
+    await refreshOverview();
+  });
+
+  $('telegramForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/pushplus/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'telegram',
+        telegram: {
+          enabled: $('tgEnabledCheck').checked,
+          bot_token: $('tgTokenInput').value.trim(),
+          chat_id: $('tgChatIdInput').value.trim(),
+          api_base: $('tgApiBaseInput').value.trim(),
+        },
+        events: readPushEventsPayload(),
+      }),
+    });
+    if (res.error) return toast(res.error, 'err');
+    $('tgTokenInput').value = '';
+    toast('Telegram 配置已保存', 'ok');
+    await loadPushConfig();
+    await refreshOverview();
+  });
 
   $('barkForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
@@ -1355,41 +1668,32 @@
     await loadPushConfig();
   });
 
-  $('btnTestBark').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/pushplus/test', { method: 'POST', body: JSON.stringify({ channel: 'bark' }) });
-      if (res.error) return toast(res.error, 'err');
-      toast(res.msg || 'Bark 测试已发送', 'ok');
-    } catch (e) {
-      toast('Bark 测试失败：' + e.message, 'err');
-    }
-  });
+  $('btnTestFeishu').addEventListener('click', () => runPushTest('btnTestFeishu', 'feishu', '飞书测试推送已发送'));
+  $('btnTestEmail').addEventListener('click', () => runPushTest('btnTestEmail', 'email', '测试邮件已发送'));
+  $('btnTestDingtalk').addEventListener('click', () => runPushTest('btnTestDingtalk', 'dingtalk', '钉钉测试推送已发送'));
+  $('btnTestWecom').addEventListener('click', () => runPushTest('btnTestWecom', 'wecom', '企业微信测试推送已发送'));
+  $('btnTestTelegram').addEventListener('click', () => runPushTest('btnTestTelegram', 'telegram', 'Telegram 测试推送已发送'));
+  $('btnTestBark').addEventListener('click', () => runPushTest('btnTestBark', 'bark', 'Bark 测试已发送'));
+  $('btnTestPushPlus').addEventListener('click', () => runPushTest('btnTestPushPlus', 'pushplus', 'PushPlus 测试已发送'));
 
-  $('btnTestPushPlus').addEventListener('click', async () => {
-    try {
-      const res = await api('/api/pushplus/test', { method: 'POST', body: JSON.stringify({ channel: 'pushplus' }) });
-      if (res.error) return toast(res.error, 'err');
-      toast(res.msg || 'PushPlus 测试已发送', 'ok');
-    } catch (e) {
-      toast('PushPlus 测试失败：' + e.message, 'err');
-    }
-  });
-
-  $('btnClearBark').addEventListener('click', async () => {
-    if (!confirm('确认清空已保存的 Bark Key？')) return;
-    await api('/api/pushplus/save', { method: 'POST', body: JSON.stringify({ channel: 'bark', clear_bark: true }) });
-    toast('已清空 Bark 配置', 'ok');
+  async function clearPushChannel(channel, flagKey, label) {
+    if (!confirm(`确认清空已保存的 ${label} 配置？`)) return;
+    const payload = { channel };
+    payload[flagKey] = true;
+    const res = await api('/api/pushplus/save', { method: 'POST', body: JSON.stringify(payload) });
+    if (res.error) return toast(res.error, 'err');
+    toast(`已清空 ${label} 配置`, 'ok');
     await loadPushConfig();
     await refreshOverview();
-  });
+  }
 
-  $('btnClearPushPlus').addEventListener('click', async () => {
-    if (!confirm('确认清空已保存的 PushPlus Token？')) return;
-    await api('/api/pushplus/save', { method: 'POST', body: JSON.stringify({ channel: 'pushplus', clear_pushplus: true }) });
-    toast('已清空 PushPlus 配置', 'ok');
-    await loadPushConfig();
-    await refreshOverview();
-  });
+  $('btnClearFeishu').addEventListener('click', () => clearPushChannel('feishu', 'clear_feishu', '飞书'));
+  $('btnClearEmail').addEventListener('click', () => clearPushChannel('email', 'clear_email', '邮箱 SMTP'));
+  $('btnClearDingtalk').addEventListener('click', () => clearPushChannel('dingtalk', 'clear_dingtalk', '钉钉'));
+  $('btnClearWecom').addEventListener('click', () => clearPushChannel('wecom', 'clear_wecom', '企业微信'));
+  $('btnClearTelegram').addEventListener('click', () => clearPushChannel('telegram', 'clear_telegram', 'Telegram'));
+  $('btnClearBark').addEventListener('click', () => clearPushChannel('bark', 'clear_bark', 'Bark'));
+  $('btnClearPushPlus').addEventListener('click', () => clearPushChannel('pushplus', 'clear_pushplus', 'PushPlus'));
 
   // ===== Logs View =====
   let lastFilteredLogs = [];
@@ -1407,7 +1711,7 @@
         const txt = ((e.tag || '') + ' ' + tagInfo.label + ' ' + (e.message || '')).toLowerCase();
         if (state.logFilter === 'keepalive' && !txt.includes('keepalive') && !txt.includes('保活') && !txt.includes('sso') && !txt.includes('自动登录') && !txt.includes('重登') && !txt.includes('巡检')) return false;
         if (state.logFilter === 'daily' && !txt.includes('daily') && !txt.includes('weekly') && !txt.includes('monthly') && !txt.includes('aidev') && !txt.includes('star') && !txt.includes('step') && !txt.includes('单步') && !txt.includes('定时') && !txt.includes('任务') && !txt.includes('日常') && !txt.includes('周常') && !txt.includes('月度') && !txt.includes('展览馆') && !txt.includes('鸿蒙') && !txt.includes('签到') && !txt.includes('补齐')) return false;
-        if (state.logFilter === 'push' && !txt.includes('推送') && !txt.includes('bark') && !txt.includes('pushplus')) return false;
+        if (state.logFilter === 'push' && !txt.includes('推送') && !txt.includes('bark') && !txt.includes('pushplus') && !txt.includes('飞书') && !txt.includes('邮箱') && !txt.includes('smtp') && !txt.includes('钉钉') && !txt.includes('企业微信') && !txt.includes('telegram')) return false;
         if (state.logFilter === 'error' && e.level !== 'error' && e.level !== 'warn') return false;
         if (state.logSearch && !txt.includes(state.logSearch.toLowerCase())) return false;
         return true;

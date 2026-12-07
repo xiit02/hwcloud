@@ -408,10 +408,12 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	barkOn := pushCfg != nil && pushCfg.barkOn()
 	ppOn := pushCfg != nil && pushCfg.pushPlusOn()
 	pushTok := ""
-	pushEnabled := barkOn || ppOn
+	pushEnabled := pushCfg != nil && pushCfg.anyChannelOn()
 	pushEv := pushPlusEvents{}
+	var activeChannels []string
 	if pushCfg != nil {
 		pushEv = pushCfg.Events
+		activeChannels = pushCfg.activeChannelNames()
 		if barkOn {
 			pushTok = strings.TrimSpace(pushCfg.BarkKey)
 			if pushTok == "" && isBarkURL(pushCfg.Token) {
@@ -421,10 +423,27 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			pushTok = pushCfg.effectivePushPlusToken()
 		}
 	}
-	hasPush := (pushCfg != nil && pushCfg.effectiveBarkURL() != "") || (pushCfg != nil && pushCfg.effectivePushPlusToken() != "")
+	if activeChannels == nil {
+		activeChannels = []string{}
+	}
+	hasPush := pushCfg != nil && pushCfg.anyChannelConfigured()
 	switch {
-	case barkOn && ppOn:
-		pushKind = "both"
+	case len(activeChannels) > 1:
+		if barkOn && ppOn && len(activeChannels) == 2 {
+			pushKind = "both"
+		} else {
+			pushKind = "multi"
+		}
+	case pushCfg != nil && pushCfg.feishuOn():
+		pushKind = "feishu"
+	case pushCfg != nil && pushCfg.emailOn():
+		pushKind = "email"
+	case pushCfg != nil && pushCfg.dingTalkOn():
+		pushKind = "dingtalk"
+	case pushCfg != nil && pushCfg.weComOn():
+		pushKind = "wecom"
+	case pushCfg != nil && pushCfg.telegramOn():
+		pushKind = "telegram"
 	case barkOn || (pushCfg != nil && pushCfg.effectiveBarkURL() != ""):
 		pushKind = "bark"
 	case ppOn || (pushCfg != nil && pushCfg.effectivePushPlusToken() != ""):
@@ -527,11 +546,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			"next_keepalive_sec":     nextKASec,
 		},
 		"push": map[string]any{
-			"enabled":      pushEnabled,
-			"configured":   hasPush,
-			"kind":         pushKind,
-			"token_masked": maskToken(pushTok),
-			"events":       pushEv,
+			"enabled":         pushEnabled,
+			"configured":      hasPush,
+			"kind":            pushKind,
+			"active_channels": activeChannels,
+			"active_count":    len(activeChannels),
+			"token_masked":    maskToken(pushTok),
+			"events":          pushEv,
 		},
 		"selected_account": selectedID,
 		"total_points":     totalPoints,

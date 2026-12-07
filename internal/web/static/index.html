@@ -381,93 +381,461 @@
         </div>
       </section>
 
-      <!-- VIEW 5: PUSH -->
+      <!-- VIEW 5: PUSH (Scheme A: Master-Detail Split) -->
       <section id="view-push" class="view">
-        <div class="push-grid">
-          <!-- Card 1: Bark -->
-          <div class="card">
-            <div class="card-header">
+        <div class="push-split-grid">
+          <!-- Left: Compact Channel List -->
+          <div class="card push-list-card">
+            <div class="card-header compact" style="margin-bottom:12px">
               <div>
-                <h3>Bark 推送（iPhone / iPad）</h3>
-                <p class="card-sub">只需输入设备 Key（默认使用官方 api.day.app）；断线或任务失败自动走强提醒。</p>
+                <h3>推送通道</h3>
+                <p class="card-sub">按需启用任意一个或多个通道</p>
               </div>
-              <span class="badge badge-muted" id="barkStatusBadge">未配置</span>
+              <span class="badge badge-muted" id="pushActiveSummaryBadge">未启用</span>
             </div>
-            <form id="barkForm" class="stack-form">
-              <div class="field">
-                <label for="barkKeyInput">Bark 设备 Key</label>
-                <input id="barkKeyInput" type="password" placeholder="直接粘贴 Bark Key（例：AbCdEf123456），也兼容完整链接" autocomplete="off">
-                <div class="field-hint" id="barkKeyHint">当前 Key：尚未配置</div>
-              </div>
-              <details class="advanced-fold">
-                <summary>自定义自建 Bark 服务器地址（可选）</summary>
-                <div class="field" style="margin-top:10px;margin-bottom:0">
-                  <label for="barkServerInput">Bark 服务器地址</label>
-                  <input id="barkServerInput" type="text" placeholder="https://api.day.app">
+            <div class="channel-list" id="pushChannelList" role="tablist" aria-label="推送通道列表">
+              <button type="button" class="channel-item selected" data-push-ch="feishu" role="tab" aria-selected="true">
+                <div class="channel-left">
+                  <div class="ch-icon ch-feishu">飞</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">飞书机器人</div>
+                    <div class="ch-sub">全端弹窗 · 免实名 · 彩色卡片</div>
+                  </div>
                 </div>
-              </details>
-              <label class="switch-row-modern" style="margin:14px 0 16px">
-                <span>启用 Bark 推送通道</span>
-                <span class="switch-toggle">
-                  <input type="checkbox" id="barkEnabledCheck">
-                  <span class="switch-slider"></span>
-                </span>
-              </label>
-              <div class="btn-group">
-                <button type="submit" class="btn btn-primary">保存 Bark</button>
-                <button type="button" id="btnTestBark" class="btn btn-secondary">测试推送</button>
-                <button type="button" id="btnClearBark" class="btn btn-ghost danger-text">清空</button>
-              </div>
-            </form>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-feishu">未配置</span>
+                </div>
+              </button>
+
+              <button type="button" class="channel-item" data-push-ch="email" role="tab" aria-selected="false">
+                <div class="channel-left">
+                  <div class="ch-icon ch-mail">邮</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">邮箱 SMTP</div>
+                    <div class="ch-sub">QQ / 163 / Gmail · 465 SSL</div>
+                  </div>
+                </div>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-email">未配置</span>
+                </div>
+              </button>
+
+              <button type="button" class="channel-item" data-push-ch="dingtalk" role="tab" aria-selected="false">
+                <div class="channel-left">
+                  <div class="ch-icon ch-ding">钉</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">钉钉机器人</div>
+                    <div class="ch-sub">Webhook + 加签 · 群消息</div>
+                  </div>
+                </div>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-dingtalk">未配置</span>
+                </div>
+              </button>
+
+              <button type="button" class="channel-item" data-push-ch="wecom" role="tab" aria-selected="false">
+                <div class="channel-left">
+                  <div class="ch-icon ch-wecom">企</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">企业微信</div>
+                    <div class="ch-sub">群机器人 Webhook · 零配置</div>
+                  </div>
+                </div>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-wecom">未配置</span>
+                </div>
+              </button>
+
+              <button type="button" class="channel-item" data-push-ch="telegram" role="tab" aria-selected="false">
+                <div class="channel-left">
+                  <div class="ch-icon ch-tg">TG</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">Telegram</div>
+                    <div class="ch-sub">Bot API · 支持自定义反代</div>
+                  </div>
+                </div>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-telegram">未配置</span>
+                </div>
+              </button>
+
+              <button type="button" class="channel-item" data-push-ch="bark" role="tab" aria-selected="false">
+                <div class="channel-left">
+                  <div class="ch-icon ch-bark">B</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">Bark (iOS)</div>
+                    <div class="ch-sub">iPhone / iPad · 掉线强提醒</div>
+                  </div>
+                </div>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-bark">未配置</span>
+                </div>
+              </button>
+
+              <button type="button" class="channel-item" data-push-ch="pushplus" role="tab" aria-selected="false">
+                <div class="channel-left">
+                  <div class="ch-icon ch-pp">P</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">PushPlus (微信)</div>
+                    <div class="ch-sub">微信推送 · 支持一对一 / 群组</div>
+                  </div>
+                </div>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-pushplus">未配置</span>
+                </div>
+              </button>
+            </div>
           </div>
 
-          <!-- Card 2: PushPlus -->
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h3>PushPlus 推送（微信）</h3>
-                <p class="card-sub">填写 PushPlus Token 同步战报到微信；与 Bark 通道完全独立、互不影响。</p>
+          <!-- Right: Dedicated Channel Config Detail -->
+          <div class="card push-detail-card">
+            <!-- Panel 1: Feishu -->
+            <div class="push-panel" id="pushPanel-feishu">
+              <div class="card-header">
+                <div>
+                  <h3>飞书自定义机器人配置</h3>
+                  <p class="card-sub">免实名、全端弹窗；支持交互彩色卡片（任务成功绿色，失败与掉线标红）。</p>
+                </div>
+                <span class="badge badge-muted" id="feishuStatusBadge">未配置</span>
               </div>
-              <span class="badge badge-muted" id="ppStatusBadge">未配置</span>
+              <form id="feishuForm" class="stack-form">
+                <div class="field-compact">
+                  <label for="feishuWebhookInput">Webhook 地址</label>
+                  <input id="feishuWebhookInput" type="password" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." autocomplete="off">
+                  <div class="field-hint" id="feishuWebhookHint">当前地址：尚未配置</div>
+                </div>
+                <div class="form-2col">
+                  <div class="field-compact">
+                    <label for="feishuSecretInput">签名校验 Secret（选填）</label>
+                    <input id="feishuSecretInput" type="password" placeholder="机器人未开启加签可留空" autocomplete="off">
+                    <div class="field-hint" id="feishuSecretHint">未开启签名校验</div>
+                    <label class="inline-check hidden" id="feishuClearSecretWrap">
+                      <input type="checkbox" id="feishuClearSecretCheck">
+                      <span>移除已保存的签名密钥</span>
+                    </label>
+                  </div>
+                  <div class="field-compact">
+                    <label for="feishuMsgTypeSelect">消息样式</label>
+                    <select id="feishuMsgTypeSelect">
+                      <option value="card">彩色交互卡片（推荐，告警标红）</option>
+                      <option value="text">简洁纯文本消息</option>
+                    </select>
+                    <div class="field-hint">交互卡片在手机与桌面端排版更清晰</div>
+                  </div>
+                </div>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用飞书推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="feishuEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存飞书配置</button>
+                  <button type="button" id="btnTestFeishu" class="btn btn-secondary">发送测试消息</button>
+                  <button type="button" id="btnClearFeishu" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+              <details class="advanced-fold" style="margin-top:14px">
+                <summary>如何 1 分钟获取飞书 Webhook？（无需企业认证）</summary>
+                <ol class="guide-steps">
+                  <li>在飞书里新建一个个人群（仅自己或小团队即可），点群右上角「设置」→「群机器人」→「添加自定义机器人」。</li>
+                  <li>复制生成的 <code>Webhook 地址</code> 粘贴到上方输入框即可。</li>
+                  <li>如在机器人安全设置中勾选了「签名校验」，顺手把 Secret 填到上方「签名校验 Secret」栏即可。</li>
+                </ol>
+              </details>
             </div>
-            <form id="pushPlusForm" class="stack-form">
-              <div class="field">
-                <label for="ppTokenInput">PushPlus Token</label>
-                <input id="ppTokenInput" type="password" placeholder="粘贴 PushPlus Token（留空保存即保留原配置）" autocomplete="off">
-                <div class="field-hint" id="ppTokenHint">当前 Token：尚未配置</div>
+
+            <!-- Panel 2: Email SMTP -->
+            <div class="push-panel hidden" id="pushPanel-email">
+              <div class="card-header">
+                <div>
+                  <h3>邮箱 SMTP 推送配置</h3>
+                  <p class="card-sub">纯标准库直连发信，支持 QQ / 163 / Gmail / Outlook 等所有标准 SMTP 邮箱。</p>
+                </div>
+                <span class="badge badge-muted" id="emailStatusBadge">未配置</span>
               </div>
-              <div class="field">
-                <label for="ppTopicInput">群组编码 Topic（选填，一对一推送请留空）</label>
-                <input id="ppTopicInput" type="text" placeholder="留空表示一对一单推">
+              <form id="emailForm" class="stack-form">
+                <div class="form-2col">
+                  <div class="field-compact">
+                    <label for="emailPresetSelect">常用邮箱预设（一键填入服务器）</label>
+                    <select id="emailPresetSelect">
+                      <option value="qq">QQ 邮箱（smtp.qq.com : 465 SSL）</option>
+                      <option value="163">网易 163 邮箱（smtp.163.com : 465 SSL）</option>
+                      <option value="gmail">Gmail（smtp.gmail.com : 465 SSL）</option>
+                      <option value="outlook">Outlook / Office365（587 STARTTLS）</option>
+                      <option value="custom">自定义 SMTP 服务器</option>
+                    </select>
+                  </div>
+                  <div class="field-compact">
+                    <label for="emailSslModeSelect">传输加密模式</label>
+                    <select id="emailSslModeSelect">
+                      <option value="ssl">SSL / TLS 隐式加密（端口 465 推荐）</option>
+                      <option value="starttls">STARTTLS 升级加密（端口 587）</option>
+                      <option value="none">不加密（仅限内网自建 25 端口）</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-2col">
+                  <div class="field-compact">
+                    <label for="emailHostInput">SMTP 服务器地址</label>
+                    <input id="emailHostInput" type="text" placeholder="smtp.qq.com" autocomplete="off">
+                  </div>
+                  <div class="field-compact">
+                    <label for="emailPortInput">SMTP 端口</label>
+                    <input id="emailPortInput" type="number" min="1" max="65535" placeholder="465">
+                  </div>
+                </div>
+                <div class="form-2col">
+                  <div class="field-compact">
+                    <label for="emailUserInput">发件邮箱账号</label>
+                    <input id="emailUserInput" type="text" placeholder="yourname@qq.com" autocomplete="off">
+                  </div>
+                  <div class="field-compact">
+                    <label for="emailPassInput">SMTP 授权码 / 应用专用密码</label>
+                    <input id="emailPassInput" type="password" placeholder="粘贴授权码（留空保存保留原授权码）" autocomplete="off">
+                    <div class="field-hint" id="emailPassHint">当前授权码：尚未配置（注意：不是邮箱登录密码）</div>
+                  </div>
+                </div>
+                <div class="field-compact">
+                  <label for="emailToInput">收件人邮箱（选填，留空默认发给发件邮箱自己）</label>
+                  <input id="emailToInput" type="text" placeholder="留空即自己发给自己；多个收件人用英文逗号分隔" autocomplete="off">
+                </div>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用邮箱 SMTP 推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="emailEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存邮箱配置</button>
+                  <button type="button" id="btnTestEmail" class="btn btn-secondary">发送测试邮件</button>
+                  <button type="button" id="btnClearEmail" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+              <details class="advanced-fold" style="margin-top:14px">
+                <summary>QQ / 163 / Gmail 授权码在哪里获取？</summary>
+                <ol class="guide-steps">
+                  <li><strong>QQ 邮箱</strong>：网页版右上角「设置」→「账户」→ 开启「POP3/SMTP 服务」→ 生成 16 位授权码。</li>
+                  <li><strong>163 邮箱</strong>：网页版「设置」→「POP3/SMTP/IMAP」→ 开启「IMAP/SMTP 服务」获取授权密码。</li>
+                  <li><strong>Gmail</strong>：开启 Google 两步验证后，在「应用专用密码」里生成一个 16 位密码填入即可。</li>
+                </ol>
+              </details>
+            </div>
+
+            <!-- Panel 3: DingTalk -->
+            <div class="push-panel hidden" id="pushPanel-dingtalk">
+              <div class="card-header">
+                <div>
+                  <h3>钉钉自定义机器人配置</h3>
+                  <p class="card-sub">支持钉钉群机器人 Webhook + HMAC-SHA256 加签校验，以 Markdown 推送战报。</p>
+                </div>
+                <span class="badge badge-muted" id="dingtalkStatusBadge">未配置</span>
               </div>
-              <label class="switch-row-modern" style="margin:14px 0 16px">
-                <span>启用 PushPlus 推送通道</span>
-                <span class="switch-toggle">
-                  <input type="checkbox" id="ppEnabledCheck">
-                  <span class="switch-slider"></span>
-                </span>
-              </label>
-              <div class="btn-group">
-                <button type="submit" class="btn btn-primary">保存 PushPlus</button>
-                <button type="button" id="btnTestPushPlus" class="btn btn-secondary">测试推送</button>
-                <button type="button" id="btnClearPushPlus" class="btn btn-ghost danger-text">清空</button>
+              <form id="dingtalkForm" class="stack-form">
+                <div class="field-compact">
+                  <label for="dingWebhookInput">Webhook 地址</label>
+                  <input id="dingWebhookInput" type="password" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." autocomplete="off">
+                  <div class="field-hint" id="dingWebhookHint">当前地址：尚未配置</div>
+                </div>
+                <div class="field-compact">
+                  <label for="dingSecretInput">加签密钥 Secret（选填，若勾选「加签」安全模式则必填）</label>
+                  <input id="dingSecretInput" type="password" placeholder="SEC...（使用自定义关键词 CloudGrow 时可留空）" autocomplete="off">
+                  <div class="field-hint" id="dingSecretHint">未配置加签密钥</div>
+                  <label class="inline-check hidden" id="dingClearSecretWrap">
+                    <input type="checkbox" id="dingClearSecretCheck">
+                    <span>移除已保存的加签密钥</span>
+                  </label>
+                </div>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用钉钉推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="dingEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存钉钉配置</button>
+                  <button type="button" id="btnTestDingtalk" class="btn btn-secondary">发送测试消息</button>
+                  <button type="button" id="btnClearDingtalk" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+              <details class="advanced-fold" style="margin-top:14px">
+                <summary>钉钉机器人安全设置提示</summary>
+                <ol class="guide-steps">
+                  <li>钉钉群设置 →「机器人」→ 添加「自定义」机器人。</li>
+                  <li>安全设置推荐勾选「加签」并把 <code>SEC...</code> 密钥填到上方，或勾选「自定义关键词」并添加关键词 <code>CloudGrow</code>。</li>
+                </ol>
+              </details>
+            </div>
+
+            <!-- Panel 4: WeCom -->
+            <div class="push-panel hidden" id="pushPanel-wecom">
+              <div class="card-header">
+                <div>
+                  <h3>企业微信群机器人配置</h3>
+                  <p class="card-sub">填入群机器人 Webhook 地址即可接收 Markdown 战报与会话掉线告警。</p>
+                </div>
+                <span class="badge badge-muted" id="wecomStatusBadge">未配置</span>
               </div>
-            </form>
+              <form id="wecomForm" class="stack-form">
+                <div class="field-compact">
+                  <label for="wecomWebhookInput">Webhook 地址</label>
+                  <input id="wecomWebhookInput" type="password" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off">
+                  <div class="field-hint" id="wecomWebhookHint">当前地址：尚未配置</div>
+                </div>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用企业微信推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="wecomEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存企业微信配置</button>
+                  <button type="button" id="btnTestWecom" class="btn btn-secondary">发送测试消息</button>
+                  <button type="button" id="btnClearWecom" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+              <details class="advanced-fold" style="margin-top:14px">
+                <summary>如何获取企业微信群机器人地址？</summary>
+                <ol class="guide-steps">
+                  <li>在企业微信群聊右上角菜单选择「添加群机器人」→「新创建一个机器人」。</li>
+                  <li>复制生成的 <code>Webhook 地址</code> 粘贴到上方并点击测试即可。</li>
+                </ol>
+              </details>
+            </div>
+
+            <!-- Panel 5: Telegram -->
+            <div class="push-panel hidden" id="pushPanel-telegram">
+              <div class="card-header">
+                <div>
+                  <h3>Telegram Bot 推送配置</h3>
+                  <p class="card-sub">通过 Bot API 直接推送到个人聊天或私有频道，支持填写 Cloudflare Worker 反代地址。</p>
+                </div>
+                <span class="badge badge-muted" id="telegramStatusBadge">未配置</span>
+              </div>
+              <form id="telegramForm" class="stack-form">
+                <div class="form-2col">
+                  <div class="field-compact">
+                    <label for="tgTokenInput">Bot Token</label>
+                    <input id="tgTokenInput" type="password" placeholder="123456789:AAH...（留空保留原 Token）" autocomplete="off">
+                    <div class="field-hint" id="tgTokenHint">当前 Token：尚未配置</div>
+                  </div>
+                  <div class="field-compact">
+                    <label for="tgChatIdInput">Chat ID</label>
+                    <input id="tgChatIdInput" type="text" placeholder="数字用户 ID 或群组 ID（如 -100...）" autocomplete="off">
+                    <div class="field-hint">可向 @userinfobot 发送消息获取自己的 Chat ID</div>
+                  </div>
+                </div>
+                <details class="advanced-fold" style="margin-bottom:10px">
+                  <summary>自定义 Telegram API 反代地址（可选，国内服务器可用）</summary>
+                  <div class="field-compact" style="margin-top:10px;margin-bottom:0">
+                    <label for="tgApiBaseInput">API 基础地址</label>
+                    <input id="tgApiBaseInput" type="text" placeholder="https://api.telegram.org">
+                  </div>
+                </details>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用 Telegram 推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="tgEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存 Telegram 配置</button>
+                  <button type="button" id="btnTestTelegram" class="btn btn-secondary">发送测试消息</button>
+                  <button type="button" id="btnClearTelegram" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Panel 6: Bark (iOS) -->
+            <div class="push-panel hidden" id="pushPanel-bark">
+              <div class="card-header">
+                <div>
+                  <h3>Bark 推送配置（iPhone / iPad）</h3>
+                  <p class="card-sub">只需输入设备 Key（默认使用官方 api.day.app）；断线或任务失败自动走强提醒（timeSensitive）。</p>
+                </div>
+                <span class="badge badge-muted" id="barkStatusBadge">未配置</span>
+              </div>
+              <form id="barkForm" class="stack-form">
+                <div class="field-compact">
+                  <label for="barkKeyInput">Bark 设备 Key</label>
+                  <input id="barkKeyInput" type="password" placeholder="直接粘贴 Bark Key（例：AbCdEf123456），也兼容完整链接" autocomplete="off">
+                  <div class="field-hint" id="barkKeyHint">当前 Key：尚未配置</div>
+                </div>
+                <details class="advanced-fold" style="margin-bottom:10px">
+                  <summary>自定义自建 Bark 服务器地址（可选）</summary>
+                  <div class="field-compact" style="margin-top:10px;margin-bottom:0">
+                    <label for="barkServerInput">Bark 服务器地址</label>
+                    <input id="barkServerInput" type="text" placeholder="https://api.day.app">
+                  </div>
+                </details>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用 Bark 推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="barkEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存 Bark 配置</button>
+                  <button type="button" id="btnTestBark" class="btn btn-secondary">发送测试推送</button>
+                  <button type="button" id="btnClearBark" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Panel 7: PushPlus -->
+            <div class="push-panel hidden" id="pushPanel-pushplus">
+              <div class="card-header">
+                <div>
+                  <h3>PushPlus 推送配置（微信）</h3>
+                  <p class="card-sub">填写 PushPlus Token 同步战报到微信；与其他通道完全独立、互不影响。</p>
+                </div>
+                <span class="badge badge-muted" id="ppStatusBadge">未配置</span>
+              </div>
+              <form id="pushPlusForm" class="stack-form">
+                <div class="field-compact">
+                  <label for="ppTokenInput">PushPlus Token</label>
+                  <input id="ppTokenInput" type="password" placeholder="粘贴 PushPlus Token（留空保存即保留原配置）" autocomplete="off">
+                  <div class="field-hint" id="ppTokenHint">当前 Token：尚未配置</div>
+                </div>
+                <div class="field-compact">
+                  <label for="ppTopicInput">群组编码 Topic（选填，一对一推送请留空）</label>
+                  <input id="ppTopicInput" type="text" placeholder="留空表示一对一单推">
+                </div>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用 PushPlus 推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="ppEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存 PushPlus</button>
+                  <button type="button" id="btnTestPushPlus" class="btn btn-secondary">发送测试推送</button>
+                  <button type="button" id="btnClearPushPlus" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+            </div>
           </div>
         </div>
 
-        <!-- Card 3: Shared Event Triggers -->
+        <!-- Bottom: Shared Event Triggers -->
         <div class="card" style="margin-top:16px">
           <div class="card-header compact">
             <div>
               <h3>全局推送触发规则</h3>
-              <p class="card-sub">控制哪些事件会触发已启用的推送通道（Bark / PushPlus 共用）</p>
+              <p class="card-sub">所有已启用的推送通道共用以下触发条件（日常巡航、任务异常、会话掉线分别提醒）</p>
             </div>
             <button type="button" id="btnSavePushEvents" class="btn btn-secondary btn-sm">保存事件开关</button>
           </div>
-          <div class="switch-list-modern">
+          <div class="push-events-grid">
             <label class="switch-row-modern">
-              <span>每日巡航 / 任务完成推送积分战报</span>
+              <span>每日巡航 / 任务完成推送战报</span>
               <span class="switch-toggle">
                 <input type="checkbox" id="pushEventDoneCheck">
                 <span class="switch-slider"></span>
@@ -481,7 +849,7 @@
               </span>
             </label>
             <label class="switch-row-modern">
-              <span class="switch-label-group">SSO 会话失效时立即推送掉线强提醒 <span class="badge badge-emerald">强烈建议</span></span>
+              <span class="switch-label-group">SSO 会话失效立即掉线提醒 <span class="badge badge-emerald">强烈建议</span></span>
               <span class="switch-toggle">
                 <input type="checkbox" id="pushEventExpiredCheck">
                 <span class="switch-slider"></span>
