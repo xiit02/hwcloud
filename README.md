@@ -4,6 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/xiit02/hwcloud?label=Release)](https://github.com/xiit02/hwcloud/releases/latest)
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20Docker-0078D6)
 [![License](https://img.shields.io/github/license/xiit02/hwcloud)](LICENSE)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1f2937)](https://linux.do)
 
 > 面向 **Windows 桌面 / 云电脑** 与 **Linux Docker / NAS** 的华为云开发者成长中心 24 小时自动化与长效会话保活控制台。
 
@@ -160,6 +161,12 @@ go test -count=1 ./cmd/... ./internal/...
 - 所有账号 Cookie、Chrome Profile、可选密码、管理员凭据（加盐哈希）及推送 Key 均仅保存在本地 `accounts/`、`state/`、`logs/` 目录（Docker 下为 `/data` 挂载卷），绝不上传任何第三方服务器。
 - `.gitignore` 与 `.dockerignore` 默认屏蔽上述运行目录，请勿将运行数据提交至公开仓库。
 - 自动重登仅在已信任设备的正常会话过期场景下辅助恢复；如遇平台图形滑块或短信二次验证，程序会立即停止并推送告警等待人工确认，不会尝试绕过人机验证。
+
+---
+
+## 社区与致谢
+
+感谢 **[LINUX DO](https://linux.do)**（https://linux.do）开源技术社区与各位佬友的支持和交流。
 
 ---
 
