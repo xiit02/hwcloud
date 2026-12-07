@@ -113,3 +113,17 @@ func CleanUsername(s string) string {
 	}
 	return strings.TrimSpace(stripInvisible(s))
 }
+
+// LooksLikePhone 判断清洗后是否为中国大陆 11 位手机号（全数字且以 1 开头）。
+func LooksLikePhone(s string) bool {
+	c := CleanPhone(s)
+	if len(c) != 11 || c[0] != '1' {
+		return false
+	}
+	for i := 0; i < len(c); i++ {
+		if c[i] < '0' || c[i] > '9' {
+			return false
+		}
+	}
+	return true
+}

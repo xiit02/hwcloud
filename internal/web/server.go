@@ -2938,7 +2938,19 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 			// 账号设置页上明明写着。
 			//
 			// 抓取失败不影响登录结果，只记在返回里让前端提示。
-			if u, uerr := task.FetchGitCodeUsername(); uerr == nil && u != "" {
+			// 优先直接复用 LoginGitCodeAuto 从 localStorage 读出的真实用户名（零额外耗时）；
+			// 仅当未拿到有效用户名（或像手机号/邮箱）时，才再启无头浏览器访问 setting/account 补抓。
+			u, _ := res["username"].(string)
+			u = strings.TrimPrefix(strings.TrimSpace(u), "@")
+			needFetch := u == "" || strings.Contains(u, "@") || textutil.LooksLikePhone(u)
+			if needFetch {
+				if fu, uerr := task.FetchGitCodeUsername(); uerr == nil && fu != "" {
+					u = fu
+				} else if uerr != nil {
+					res["username_error"] = uerr.Error()
+				}
+			}
+			if u != "" {
 				res["gitcode_username"] = u
 				if u != acc.GitCodeUser {
 					_ = s.store.Update(id, func(a *account.Account) {
@@ -2950,8 +2962,6 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 					res["username_updated"] = true
 					res["previous_username"] = acc.GitCodeUser
 				}
-			} else if uerr != nil {
-				res["username_error"] = uerr.Error()
 			}
 			return res
 

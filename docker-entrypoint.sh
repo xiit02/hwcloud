@@ -15,6 +15,17 @@ rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
 Xvfb "${DISPLAY}" -screen 0 1440x900x24 -ac +render -noreset >/tmp/xvfb.log 2>&1 &
 sleep 1
 
+# 静默禁用 fluxbox 默认壁纸脚本（避免 noVNC 弹出 fbsetbg 找不到壁纸工具的提示框）
+ln -sf /bin/true /usr/local/bin/fbsetbg
+mkdir -p /root/.fluxbox
+cat >/root/.fluxbox/init <<'EOF'
+session.screen0.rootCommand: true
+session.screen0.toolbar.visible: false
+EOF
+cat >/root/.fluxbox/overlay <<'EOF'
+background: none
+EOF
+
 fluxbox >/tmp/fluxbox.log 2>&1 &
 
 # 仅绑定 127.0.0.1，绝不直接暴露 VNC 端口；统一经 CloudGrow 登录鉴权后的 /vnc/ 反代访问

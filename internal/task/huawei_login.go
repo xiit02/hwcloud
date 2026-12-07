@@ -109,14 +109,44 @@ func probeGrowUserFromContext(ctx playwright.BrowserContext, ua string) map[stri
 	return nil
 }
 
+var syncSkipDirs = map[string]bool{
+	"Cache":                    true,
+	"Cache_Data":               true,
+	"Code Cache":               true,
+	"GPUCache":                 true,
+	"GrShaderCache":            true,
+	"GraphiteDawnCache":        true,
+	"DawnGraphiteCache":        true,
+	"DawnWebGPUCache":          true,
+	"ShaderCache":              true,
+	"Crashpad":                 true,
+	"BrowserMetrics":           true,
+	"Safe Browsing":            true,
+	"component_crx_cache":      true,
+	"OnDeviceHeadSuggestModel": true,
+	"OptimizationHints":        true,
+	"Subresource Filter":       true,
+}
+
 func SyncStateDir(srcDir, dstDir string) error {
 	if filepath.Clean(srcDir) == filepath.Clean(dstDir) { return nil }
+	// 如果目标目录尚不存在（首次添加账号），直接原子重命名整个目录（毫秒级，避免跨挂载卷逐个拷贝上百个 Chrome 文件）。
+	if _, err := os.Stat(dstDir); os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(dstDir), 0o755); err == nil {
+			if err := os.Rename(srcDir, dstDir); err == nil {
+				return nil
+			}
+		}
+	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil { return err }
 	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil { return nil }
 		rel, err := filepath.Rel(srcDir, path)
 		if err != nil || rel == "." { return nil }
 		base := filepath.Base(rel)
+		if info.IsDir() && syncSkipDirs[base] {
+			return filepath.SkipDir
+		}
 		if strings.HasPrefix(base, "Singleton") || base == "lockfile" || base == "LOCK" { return nil }
 		target := filepath.Join(dstDir, rel)
 		if info.IsDir() { _ = os.MkdirAll(target, 0o755); return nil }
@@ -155,11 +185,10 @@ func extractHwidSid(ctx playwright.BrowserContext, page playwright.Page) string 
 
 	for _, u := range []string{
 		"https://auth.huaweicloud.com/authui/login.html?service=https%3A%2F%2Fwww.huaweicloud.com%2F&locale=zh-cn",
-		"https://id1.cloud.huawei.com/UnifiedIDMPortal/portal/index.html",
 	} {
 		if _, err := tmp.Goto(u, playwright.PageGotoOptions{
 			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-			Timeout:   playwright.Float(20000),
+			Timeout:   playwright.Float(5000),
 		}); err != nil {
 			continue
 		}
@@ -931,19 +960,26 @@ func LoginHuaweiUser(timeoutSec int) (string, error) {
 
 	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
 	var personal map[string]any
-	for time.Now().Before(deadline) {
+	for i := 0; time.Now().Before(deadline); i++ {
 		if page.IsClosed() {
 			return "", fmt.Errorf("浏览器窗口被关闭，登录流程中止")
 		}
-		if m := probeLoginPage(page); m != nil {
-			personal = m
-			break
+		if !isHuaweiLoginURL(page.URL()) {
+			if m := probeLoginPage(page); m != nil {
+				personal = m
+				break
+			}
+			if m := probeGrowUserFromContext(ctx, ua); m != nil {
+				personal = m
+				break
+			}
+		} else if i%3 == 0 {
+			if m := probeGrowUserFromContext(ctx, ua); m != nil {
+				personal = m
+				break
+			}
 		}
-		if m := probeGrowUserFromContext(ctx, ua); m != nil {
-			personal = m
-			break
-		}
-		time.Sleep(3 * time.Second)
+		time.Sleep(1 * time.Second)
 	}
 	if personal == nil {
 		return "", fmt.Errorf("超时未检测到登录态")

@@ -1124,11 +1124,15 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 		}
 		return nil, fmt.Errorf("找不到「密码登录」入口，GitCode 登录页可能改版")
 	}
-	page.WaitForTimeout(2500)
-
-	// 2. 填账密。placeholder 也是双语的，按 input 类型兜底更稳。
+	// 等待密码输入框真正渲染出来（通常 200~500ms），避免固定盲等 2.5 秒。
 	userSel := `input[placeholder="请填写用户名/邮箱"], input[placeholder="Please fill in Username/Email"], input.devui-input__inner[type="text"]`
 	passSel := `input[placeholder="请填写密码"], input[placeholder="Please fill in Password"], input.devui-input__inner[type="password"]`
+	_ = page.Locator(passSel).First().WaitFor(playwright.LocatorWaitForOptions{
+		State:   playwright.WaitForSelectorStateVisible,
+		Timeout: playwright.Float(4000),
+	})
+
+	// 2. 填账密。placeholder 也是双语的，按 input 类型兜底更稳。
 	if err := page.Locator(userSel).First().Fill(account); err != nil {
 		return nil, fmt.Errorf("填用户名失败: %w", err)
 	}
@@ -1274,7 +1278,7 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 				fmt.Println("[!] 检测到需要安全验证，请在弹出的 Chrome 窗口中手动完成（完成后会自动保存）")
 			}
 		}
-		time.Sleep(1200 * time.Millisecond)
+		time.Sleep(600 * time.Millisecond)
 	}
 	if rawUser == nil {
 		if needCaptcha {
@@ -1283,7 +1287,7 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 		return nil, fmt.Errorf("超时未检测到 GitCode 登录态（账密错误或被风控）")
 	}
 
-	time.Sleep(2 * time.Second)
+	time.Sleep(800 * time.Millisecond)
 	if _, err := ctx.StorageState(playwright.BrowserContextStorageStateOptions{
 		Path: playwright.String(config.GitCodeStateFile()),
 	}); err != nil {

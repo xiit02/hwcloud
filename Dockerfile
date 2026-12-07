@@ -62,6 +62,12 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+# 单独安装轻量 tini 作为 PID 1，自动回收容器内退出的 Chromium 僵尸子进程（仅 ~250KB，复用上方缓存层）
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends tini; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/cloudgrow /app/cloudgrow
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 RUN chmod +x /app/cloudgrow /app/docker-entrypoint.sh
@@ -81,4 +87,4 @@ EXPOSE 8899
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD curl -sf http://127.0.0.1:8899/api/auth/state >/dev/null || exit 1
 
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/docker-entrypoint.sh"]
