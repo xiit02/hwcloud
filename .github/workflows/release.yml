@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v3.2.0)"
+        description: "Release tag (e.g. v3.2.2)"
         required: true
-        default: "v3.2.0"
+        default: "v3.2.2"
+      notes:
+        description: "Optional custom release notes (leave empty to auto-extract from CHANGELOG.md)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -127,6 +131,9 @@ jobs:
     needs: [build-windows, build-linux, publish-docker]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
@@ -147,10 +154,64 @@ jobs:
           test -s cloudgrow-linux-amd64.tar.gz
           sha256sum cloudgrow-win-amd64.zip cloudgrow-linux-amd64.tar.gz > SHA256SUMS.txt
 
+      - name: Build release notes from CHANGELOG.md
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+          CUSTOM_NOTES: ${{ github.event.inputs.notes }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ.get("RELEASE_TAG", "").strip()
+          custom = os.environ.get("CUSTOM_NOTES", "").strip()
+          repo = os.environ.get("REPO", "xiit02/hwcloud").strip()
+          body_section = ""
+
+          if custom:
+              body_section = custom
+          elif pathlib.Path("CHANGELOG.md").is_file():
+              text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+              sections = re.split(r"(?m)^##\s+", text)
+              matched = ""
+              first = ""
+              for sec in sections[1:]:
+                  lines = sec.splitlines()
+                  if not lines:
+                      continue
+                  heading = lines[0].strip().strip("[]")
+                  content = "\n".join(lines[1:]).strip()
+                  if not first and content:
+                      first = content
+                  if tag and (heading == tag or heading.startswith(tag + " ") or heading.lstrip("v") == tag.lstrip("v")):
+                      matched = content
+                      break
+              body_section = matched or first
+
+          parts = []
+          if body_section:
+              parts.append(body_section)
+          parts.append(
+              "### 下载与无损升级说明\n\n"
+              "- **Windows 桌面 / 云电脑**：下载下方 `cloudgrow-win-amd64.zip` 解压即可运行；**老版本升级**只需先退出托盘程序，用新版 `cloudgrow.exe` 覆盖原文件即可，已有 `accounts/`、`state/` 配置与登录态会自动保留。\n"
+              "- **Linux Docker / NAS**：直接拉取最新多架构镜像（`amd64` / `arm64`），挂载卷数据自动保留：\n"
+              "  ```bash\n"
+              f"  docker pull ghcr.io/{repo}:latest\n"
+              "  ```\n"
+              "- **Linux 裸机包**：下载 `cloudgrow-linux-amd64.tar.gz` 解压运行，完整部署说明见仓库 [README.md](https://github.com/"
+              f"{repo}#readme)。\n"
+              "- **文件校验**：所有成品的 SHA256 校验和已附在 `SHA256SUMS.txt` 中。"
+          )
+          pathlib.Path("release-notes.md").write_text("\n\n---\n\n".join(parts) + "\n", encoding="utf-8")
+          PY
+          cat release-notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: CloudGrow ${{ github.event.inputs.tag || github.ref_name }}
+          body_path: release-notes.md
           generate_release_notes: true
           files: |
             release-files/cloudgrow-win-amd64.zip
