@@ -66,7 +66,8 @@ func AccountID() string {
 	return strings.TrimSpace(os.Getenv("HWCLOUD_ACCOUNT"))
 }
 
-// Root 依次通过 HWCLOUD_HOME、当前目录向上查找 state/data、可执行文件目录定位项目根目录。
+// Root 优先使用 CLOUDGROW_HOME，其次兼容 HWCLOUD_HOME；未设置时从当前目录、
+// 可执行文件目录向上查找运行数据标记，最后退回可执行文件所在目录。
 func Root() string {
 	if v := os.Getenv("CLOUDGROW_HOME"); v != "" {
 		return v

@@ -241,6 +241,23 @@ func (s *Session) HTTPClient() *http.Client {
 //
 // 只取 huaweicloud.com 及其子域的 Cookie：其它域（gitcode 等）的
 // Cookie 混进去会污染请求。
+// CookieHeaderForURL returns only cookies applicable to the destination, preserving
+// the jar's domain/path ordering instead of merging unrelated sites' cookies.
+func (s *Session) CookieHeaderForURL(rawURL string) string {
+	if s.jar == nil {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || (u.Hostname() != "huaweicloud.com" && !strings.HasSuffix(u.Hostname(), ".huaweicloud.com")) {
+		return ""
+	}
+	req := &http.Request{Header: make(http.Header)}
+	for _, c := range s.jar.Cookies(u) {
+		req.AddCookie(c)
+	}
+	return req.Header.Get("Cookie")
+}
+
 func (s *Session) CookieHeader() string {
 	if s.jar == nil {
 		return ""

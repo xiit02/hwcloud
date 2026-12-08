@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/playwright-community/playwright-go"
@@ -75,21 +77,166 @@ func defaultBrowserArgs() []string {
 	return args
 }
 
-// findSystemBrowser 探测本机 Chrome / Chromium（支持环境变量、Windows、Linux Docker 与 macOS）。
-// 返回 (executablePath, channel)：若返回 executablePath 非空，直接指定可执行文件；否则按 channel 启动。
-func findSystemBrowser() (string, string) {
+func fileExistsNonDir(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func envBrowserOverride() string {
 	for _, envKey := range []string{"CHROME_PATH", "CHROMIUM_PATH", "PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"} {
-		if p := strings.TrimSpace(os.Getenv(envKey)); p != "" {
-			if _, err := os.Stat(p); err == nil {
-				return p, ""
+		if p := strings.TrimSpace(os.Getenv(envKey)); fileExistsNonDir(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// findPlaywrightChromiumIn scans ms-playwright cache roots for any installed Chromium binary
+// (newest revision first), so an existing chromium-* download is reused even if revision differs.
+func findPlaywrightChromiumIn(cacheRoots []string, goos string) string {
+	type revCand struct {
+		rev  int
+		path string
+	}
+	var found []revCand
+	relPaths := []string{
+		filepath.Join("chrome-linux64", "chrome"),
+		filepath.Join("chrome-linux", "chrome"),
+	}
+	switch goos {
+	case "windows":
+		relPaths = []string{
+			filepath.Join("chrome-win64", "chrome.exe"),
+			filepath.Join("chrome-win", "chrome.exe"),
+		}
+	case "darwin":
+		relPaths = []string{
+			filepath.Join("chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"),
+			filepath.Join("chrome-mac-arm64", "Chromium.app", "Contents", "MacOS", "Chromium"),
+		}
+	}
+	for _, root := range cacheRoots {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "chromium-") {
+				continue
+			}
+			revNum, _ := strconv.Atoi(strings.TrimPrefix(e.Name(), "chromium-"))
+			for _, rel := range relPaths {
+				cand := filepath.Join(root, e.Name(), rel)
+				if fileExistsNonDir(cand) {
+					found = append(found, revCand{rev: revNum, path: cand})
+					break
+				}
 			}
 		}
 	}
-	if runtime.GOOS == "windows" {
-		if chromeExists() {
-			return "", "chrome"
+	if len(found) == 0 {
+		return ""
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].rev != found[j].rev {
+			return found[i].rev > found[j].rev
 		}
-		return "", ""
+		return found[i].path > found[j].path
+	})
+	return found[0].path
+}
+
+// findWindowsBrowserIn locates Chrome -> Chromium (standalone / PATH / ms-playwright) -> Edge
+// using explicit base directories and the platform PATH lookup function.
+func findWindowsBrowserIn(bases []string, pwCacheRoots []string, lookPath func(string) (string, error)) string {
+	// 1. Google Chrome
+	for _, base := range bases {
+		if strings.TrimSpace(base) == "" {
+			continue
+		}
+		if p := filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe"); fileExistsNonDir(p) {
+			return p
+		}
+	}
+	if lookPath != nil {
+		if p, err := lookPath("chrome.exe"); err == nil && fileExistsNonDir(p) {
+			return p
+		}
+	}
+
+	// 2. Standalone / Portable Chromium (installer, Scoop, Winget, Ungoogled, PATH, or ms-playwright cache)
+	for _, base := range bases {
+		if strings.TrimSpace(base) == "" {
+			continue
+		}
+		for _, rel := range []string{
+			filepath.Join("Chromium", "Application", "chrome.exe"),
+			filepath.Join("Chromium", "chrome.exe"),
+			filepath.Join("ungoogled-chromium", "chrome.exe"),
+		} {
+			if p := filepath.Join(base, rel); fileExistsNonDir(p) {
+				return p
+			}
+		}
+	}
+	if lookPath != nil {
+		for _, bin := range []string{"chromium.exe", "chromium"} {
+			if p, err := lookPath(bin); err == nil && fileExistsNonDir(p) {
+				return p
+			}
+		}
+	}
+	if p := findPlaywrightChromiumIn(pwCacheRoots, "windows"); p != "" {
+		return p
+	}
+
+	// 3. Microsoft Edge (pre-installed on almost all Windows 10/11 & Cloud PCs)
+	for _, base := range bases {
+		if strings.TrimSpace(base) == "" {
+			continue
+		}
+		if p := filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe"); fileExistsNonDir(p) {
+			return p
+		}
+	}
+	if lookPath != nil {
+		if p, err := lookPath("msedge.exe"); err == nil && fileExistsNonDir(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// FindSystemExecutable 探测本机可用的 Chromium 内核浏览器可执行文件路径。
+// Windows 按优先级依次查找：环境变量 → Chrome → Chromium（独立安装 / PATH / ms-playwright）→ Microsoft Edge。
+func FindSystemExecutable() string {
+	if p := envBrowserOverride(); p != "" {
+		return p
+	}
+	if runtime.GOOS == "windows" {
+		bases := []string{
+			os.Getenv("ProgramFiles"),
+			os.Getenv("ProgramFiles(x86)"),
+			os.Getenv("LOCALAPPDATA"),
+		}
+		var pwRoots []string
+		if v := strings.TrimSpace(os.Getenv("PLAYWRIGHT_BROWSERS_PATH")); v != "" && v != "0" {
+			pwRoots = append(pwRoots, v)
+		}
+		if lad := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); lad != "" {
+			pwRoots = append(pwRoots, filepath.Join(lad, "ms-playwright"))
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			pwRoots = append(pwRoots, filepath.Join(home, ".cache", "ms-playwright"))
+		}
+		return findWindowsBrowserIn(bases, pwRoots, exec.LookPath)
 	}
 	candidates := []string{
 		"/usr/bin/google-chrome",
@@ -98,17 +245,42 @@ func findSystemBrowser() (string, string) {
 		"/usr/bin/chromium",
 		"/usr/bin/chromium-browser",
 		"/snap/bin/chromium",
+		"/usr/bin/microsoft-edge",
 		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		"/Applications/Chromium.app/Contents/MacOS/Chromium",
+		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 	}
 	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
-			return p, ""
+		if fileExistsNonDir(p) {
+			return p
 		}
 	}
-	for _, bin := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"} {
-		if p, err := exec.LookPath(bin); err == nil {
-			return p, ""
+	for _, bin := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"} {
+		if p, err := exec.LookPath(bin); err == nil && fileExistsNonDir(p) {
+			return p
 		}
+	}
+	var unixPWRoots []string
+	if v := strings.TrimSpace(os.Getenv("PLAYWRIGHT_BROWSERS_PATH")); v != "" && v != "0" {
+		unixPWRoots = append(unixPWRoots, v)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		unixPWRoots = append(unixPWRoots, filepath.Join(home, ".cache", "ms-playwright"))
+	}
+	return findPlaywrightChromiumIn(unixPWRoots, runtime.GOOS)
+}
+
+// findSystemBrowser 探测本机 Chrome / Chromium / Edge（支持环境变量、Windows、Linux Docker 与 macOS）。
+// 返回 (executablePath, channel)：若返回 executablePath 非空，直接指定可执行文件；否则按 channel 启动。
+func findSystemBrowser() (string, string) {
+	if execPath := FindSystemExecutable(); execPath != "" {
+		return execPath, ""
+	}
+	if runtime.GOOS == "windows" {
+		if chromeExists() {
+			return "", "chrome"
+		}
+		return "", ""
 	}
 	return "", ""
 }
@@ -145,7 +317,7 @@ func chromeExists() bool {
 		if base == "" {
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe")); err == nil {
+		if fileExistsNonDir(filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe")) {
 			return true
 		}
 	}

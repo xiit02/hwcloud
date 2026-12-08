@@ -16,6 +16,7 @@ import (
 
 	"github.com/playwright-community/playwright-go"
 
+	"cloudgrow/internal/browser"
 	"cloudgrow/internal/config"
 	"cloudgrow/internal/huawei"
 )
@@ -394,50 +395,7 @@ func ensureGalleryBrowser(profile, port string) error {
 }
 
 func findGalleryChrome() string {
-	if envPath := strings.TrimSpace(os.Getenv("CHROME_PATH")); envPath != "" {
-		if _, err := os.Stat(envPath); err == nil {
-			return envPath
-		}
-	}
-	if runtime.GOOS == "windows" {
-		for _, base := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), os.Getenv("LOCALAPPDATA")} {
-			if base == "" {
-				continue
-			}
-			for _, rel := range []string{
-				filepath.Join("Google", "Chrome", "Application", "chrome.exe"),
-				filepath.Join("Microsoft", "Edge", "Application", "msedge.exe"),
-			} {
-				p := filepath.Join(base, rel)
-				if _, err := os.Stat(p); err == nil {
-					return p
-				}
-			}
-		}
-		for _, bin := range []string{"chrome.exe", "msedge.exe"} {
-			if p, err := exec.LookPath(bin); err == nil {
-				return p
-			}
-		}
-		return ""
-	}
-	for _, p := range []string{
-		"/usr/bin/google-chrome",
-		"/usr/bin/google-chrome-stable",
-		"/opt/google/chrome/chrome",
-		"/usr/bin/chromium",
-		"/usr/bin/chromium-browser",
-	} {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	for _, bin := range []string{"google-chrome", "chromium", "chromium-browser"} {
-		if p, err := exec.LookPath(bin); err == nil {
-			return p
-		}
-	}
-	return ""
+	return browser.FindSystemExecutable()
 }
 
 func runLocal(name string, args ...string) (string, error) {
@@ -735,7 +693,6 @@ func openAIShell(ctx playwright.BrowserContext) (playwright.Page, playwright.Fra
 	return page, shell, nil
 }
 
-
 // asBool 把 JS 返回值宽松转 bool。
 //
 // Playwright 的 Evaluate 在某些版本会把 true/false 序列化成字符串，
@@ -774,7 +731,7 @@ func findDevstationPage(ctx playwright.BrowserContext) playwright.Page {
 // 旧站 developer.huaweicloud.com/grow 的任务中心已显示
 // 「当前平台任务已下线，请前往新平台参与」，卡片根本不存在，
 // 四个账号全部报「未找到入口（页面 1912 字）」。新站实测有该卡片
-// 和可点的「去完成」按钮（GrowNewPageProbe 实证）。
+// 和可点的「去完成」按钮。
 func navigateFromGrowthCenter(ctx playwright.BrowserContext, page playwright.Page) error {
 	logStep("  从新版成长中心进入（真实跳转链路）")
 
@@ -1075,197 +1032,6 @@ func navigateFromGrowthCenter(ctx playwright.BrowserContext, page playwright.Pag
 		}
 	}
 	return fmt.Errorf("点击后未出现 devstation 页面")
-}
-
-// GrowPageProbe 只读诊断：打开成长中心页面，dump 任务卡片情况。
-//
-// 用途：navigateFromGrowthCenter 报「未找到入口」时，光看页面字数
-// 定位不了是改版了、卡片文案变了、还是整页没渲染。这个探针不点任何
-// 按钮，把正文、含「发布作品」的元素文本、所有「去完成」按钮数量
-// 原样带回来，一眼看清页面长什么样。
-func GrowPageProbe() (map[string]any, error) {
-	out := map[string]any{"account": config.AccountID()}
-
-	pw, err := playwright.Run()
-	if err != nil {
-		return out, fmt.Errorf("启动 playwright 失败: %v", err)
-	}
-	defer pw.Stop()
-
-	acct := config.AccountID()
-	profile, port := galleryProfileFor(acct)
-	defer closeGalleryBrowser(port)
-	if err := ensureGalleryBrowser(profile, port); err != nil {
-		return out, err
-	}
-	br, err := pw.Chromium.ConnectOverCDP("http://127.0.0.1:" + port)
-	if err != nil {
-		return out, fmt.Errorf("CDP 连接失败: %v", err)
-	}
-	defer br.Close()
-
-	ctx := br.Contexts()[0]
-	pages := ctx.Pages()
-	for i := len(pages) - 1; i >= 1; i-- {
-		_ = pages[i].Close()
-	}
-	page := pages[0]
-	if _, err := page.Goto("https://developer.huaweicloud.com/grow",
-		playwright.PageGotoOptions{
-			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-			Timeout:   playwright.Float(90000),
-		}); err != nil {
-		return out, fmt.Errorf("打开成长中心失败: %v", err)
-	}
-	page.WaitForTimeout(12000)
-
-	out["url"] = page.URL()
-	body, _ := page.Locator("body").InnerText()
-	out["body_len"] = len(body)
-	// 页面标题可能整段太长，截前 1500 字
-	r := []rune(body)
-	if len(r) > 1500 {
-		r = r[:1500]
-	}
-	out["body"] = string(r)
-
-	// 任务卡片相关元素
-	info, err := page.Evaluate(`() => {
-		const res = {cards: [], buttons: [], titles: []};
-		// 所有含「发布作品」的元素（取最内层）
-		for (const e of document.querySelectorAll('*')) {
-			const t = (e.innerText||'').trim();
-			if (!t || t.indexOf('发布作品') < 0) continue;
-			let inner = true;
-			for (const c of e.children) {
-				if ((c.innerText||'').indexOf('发布作品') >= 0) { inner = false; break; }
-			}
-			if (inner) res.titles.push(t.slice(0, 120));
-		}
-		// 所有「去完成」按钮
-		for (const b of document.querySelectorAll('button,a,div,span')) {
-			const t = (b.innerText||'').trim();
-			if (t === '去完成' || t === '已完成') {
-				const r = b.getBoundingClientRect();
-				res.buttons.push({text: t, w: Math.round(r.width), h: Math.round(r.height), visible: r.width>0 && r.height>0});
-			}
-		}
-		// 任务区块里的卡片标题
-		for (const e of document.querySelectorAll('[class*=task],[class*=card],[class*=mission]')) {
-			const t = (e.innerText||'').trim();
-			if (t && t.length < 80 && t.indexOf('\n') < 0) res.cards.push(t);
-		}
-		res.cards = [...new Set(res.cards)].slice(0, 40);
-		res.titles = [...new Set(res.titles)].slice(0, 10);
-		return res;
-	}`)
-	if err != nil {
-		out["eval_err"] = err.Error()
-	} else if m, ok := info.(map[string]any); ok {
-		out["titles"] = m["titles"]
-		out["buttons"] = m["buttons"]
-		out["cards"] = m["cards"]
-	}
-	return out, nil
-}
-
-// GrowNewPageProbe 只读诊断：打开**新版**成长中心，dump 任务卡片情况。
-//
-// 2026-11-24：旧站 developer.huaweicloud.com/grow 的任务中心已显示
-// 「当前平台任务已下线，请前往新平台参与」，navigateFromGrowthCenter
-// 在旧站找「在开发者作品展览馆中发布作品」卡片永远找不到。
-// 这个探针看新站 grow.developer.huaweicloud.com 的卡片长什么样，
-// 供改跳转链路前确认入口形态。
-func GrowNewPageProbe() (map[string]any, error) {
-	out := map[string]any{"account": config.AccountID()}
-
-	pw, err := playwright.Run()
-	if err != nil {
-		return out, fmt.Errorf("启动 playwright 失败: %v", err)
-	}
-	defer pw.Stop()
-
-	acct := config.AccountID()
-	profile, port := galleryProfileFor(acct)
-	defer closeGalleryBrowser(port)
-	if err := ensureGalleryBrowser(profile, port); err != nil {
-		return out, err
-	}
-	br, err := pw.Chromium.ConnectOverCDP("http://127.0.0.1:" + port)
-	if err != nil {
-		return out, fmt.Errorf("CDP 连接失败: %v", err)
-	}
-	defer br.Close()
-
-	ctx := br.Contexts()[0]
-	pages := ctx.Pages()
-	for i := len(pages) - 1; i >= 1; i-- {
-		_ = pages[i].Close()
-	}
-	page := pages[0]
-	// 新站是 Vue SPA，cookie 在 .huaweicloud.com 域上应该直接带过去
-	if _, err := page.Goto(huawei.GrowBase+"/",
-		playwright.PageGotoOptions{
-			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-			Timeout:   playwright.Float(90000),
-		}); err != nil {
-		return out, fmt.Errorf("打开新成长中心失败: %v", err)
-	}
-	// SPA 渲染慢，多等几轮，轮询任务卡片出现
-	for i := 0; i < 5; i++ {
-		page.WaitForTimeout(6000)
-		body, _ := page.Locator("body").InnerText()
-		if strings.Contains(body, "发布作品") || strings.Contains(body, "任务") {
-			out["waited_rounds"] = i + 1
-			break
-		}
-	}
-
-	out["url"] = page.URL()
-	body, _ := page.Locator("body").InnerText()
-	out["body_len"] = len(body)
-	r := []rune(body)
-	if len(r) > 1600 {
-		r = r[:1600]
-	}
-	out["body"] = string(r)
-
-	info, err := page.Evaluate(`() => {
-		const res = {cards: [], buttons: [], titles: []};
-		for (const e of document.querySelectorAll('*')) {
-			const t = (e.innerText||'').trim();
-			if (!t || t.indexOf('发布作品') < 0) continue;
-			let inner = true;
-			for (const c of e.children) {
-				if ((c.innerText||'').indexOf('发布作品') >= 0) { inner = false; break; }
-			}
-			if (inner) res.titles.push(t.slice(0, 160));
-		}
-		for (const b of document.querySelectorAll('button,a,div,span')) {
-			const t = (b.innerText||'').trim();
-			if (t === '去完成' || t === '已完成' || t === '去报名' || t === '立即参与') {
-				const r = b.getBoundingClientRect();
-				res.buttons.push({text: t, w: Math.round(r.width), h: Math.round(r.height), visible: r.width>0 && r.height>0});
-			}
-		}
-		for (const e of document.querySelectorAll('[class*=task],[class*=card],[class*=mission],[class*=item]')) {
-			const t = (e.innerText||'').trim();
-			if (t && t.length < 100 && t.indexOf('\n') >= 0 && (t.indexOf('发布')>=0 || t.indexOf('Star')>=0 || t.indexOf('签到')>=0)) {
-				res.cards.push(t.slice(0, 100));
-			}
-		}
-		res.cards = [...new Set(res.cards)].slice(0, 40);
-		res.titles = [...new Set(res.titles)].slice(0, 10);
-		return res;
-	}`)
-	if err != nil {
-		out["eval_err"] = err.Error()
-	} else if m, ok := info.(map[string]any); ok {
-		out["titles"] = m["titles"]
-		out["buttons"] = m["buttons"]
-		out["cards"] = m["cards"]
-	}
-	return out, nil
 }
 
 // dismissGalleryDialogs 处理 DevSpace 的四道开通/协议弹窗。
@@ -1997,7 +1763,6 @@ email = %q
 	}
 	return os.Rename(tmp, path)
 }
-
 
 // parseGalleryResult 从对话文本里抽取发布结果。
 func parseGalleryResult(txt string) *GalleryResult {

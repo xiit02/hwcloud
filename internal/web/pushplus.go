@@ -16,21 +16,22 @@ import (
 	"cloudgrow/internal/config"
 )
 
-// pushPlusConfig 持久化在 state/pushplus.json 中，支持飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark 与 PushPlus 多通道独立配置。
+// pushPlusConfig 持久化在 state/pushplus.json 中，支持飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus 与 Server酱 Turbo 八通道独立配置。
 type pushPlusConfig struct {
-	Token           string          `json:"token"`
-	Enabled         bool            `json:"enabled"`
-	Events          pushPlusEvents  `json:"events"`
-	Topic           string          `json:"topic,omitempty"`
-	BarkServer      string          `json:"bark_server,omitempty"`
-	BarkKey         string          `json:"bark_key,omitempty"`
-	BarkEnabled     *bool           `json:"bark_enabled,omitempty"`
-	PushPlusEnabled *bool           `json:"pushplus_enabled,omitempty"`
-	Feishu          *feishuConfig   `json:"feishu,omitempty"`
-	Email           *emailConfig    `json:"email,omitempty"`
-	DingTalk        *dingTalkConfig `json:"dingtalk,omitempty"`
-	WeCom           *weComConfig    `json:"wecom,omitempty"`
-	Telegram        *telegramConfig `json:"telegram,omitempty"`
+	Token           string            `json:"token"`
+	Enabled         bool              `json:"enabled"`
+	Events          pushPlusEvents    `json:"events"`
+	Topic           string            `json:"topic,omitempty"`
+	BarkServer      string            `json:"bark_server,omitempty"`
+	BarkKey         string            `json:"bark_key,omitempty"`
+	BarkEnabled     *bool             `json:"bark_enabled,omitempty"`
+	PushPlusEnabled *bool             `json:"pushplus_enabled,omitempty"`
+	Feishu          *feishuConfig     `json:"feishu,omitempty"`
+	Email           *emailConfig      `json:"email,omitempty"`
+	DingTalk        *dingTalkConfig   `json:"dingtalk,omitempty"`
+	WeCom           *weComConfig      `json:"wecom,omitempty"`
+	Telegram        *telegramConfig   `json:"telegram,omitempty"`
+	ServerChan      *serverChanConfig `json:"serverchan,omitempty"`
 }
 
 type pushPlusEvents struct {
@@ -651,11 +652,12 @@ func (s *Server) handlePushPlusGet(w http.ResponseWriter, r *http.Request) {
 			"token_masked": maskToken(ppTok),
 			"topic":        cfg.Topic,
 		},
-		"feishu":   feishuResp,
-		"email":    emailResp,
-		"dingtalk": dingResp,
-		"wecom":    wecomResp,
-		"telegram": tgResp,
+		"feishu":     feishuResp,
+		"email":      emailResp,
+		"dingtalk":   dingResp,
+		"wecom":      wecomResp,
+		"telegram":   tgResp,
+		"serverchan": serverChanPublicConfig(cfg),
 	})
 }
 
@@ -665,16 +667,23 @@ func (s *Server) handlePushPlusSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Channel         string  `json:"channel"` // "" | "bark" | "pushplus" | "feishu" | "email" | "dingtalk" | "wecom" | "telegram" | "events"
-		Token           string  `json:"token"`
-		ClearToken      bool    `json:"clear_token"`
-		ClearBark       bool    `json:"clear_bark"`
-		ClearPushPlus   bool    `json:"clear_pushplus"`
-		ClearFeishu     bool    `json:"clear_feishu"`
-		ClearEmail      bool    `json:"clear_email"`
-		ClearDingTalk   bool    `json:"clear_dingtalk"`
-		ClearWeCom      bool    `json:"clear_wecom"`
-		ClearTelegram   bool    `json:"clear_telegram"`
+		Channel         string `json:"channel"` // "" | "bark" | "pushplus" | "feishu" | "email" | "dingtalk" | "wecom" | "telegram" | "events"
+		Token           string `json:"token"`
+		ClearToken      bool   `json:"clear_token"`
+		ClearBark       bool   `json:"clear_bark"`
+		ClearPushPlus   bool   `json:"clear_pushplus"`
+		ClearFeishu     bool   `json:"clear_feishu"`
+		ClearEmail      bool   `json:"clear_email"`
+		ClearDingTalk   bool   `json:"clear_dingtalk"`
+		ClearWeCom      bool   `json:"clear_wecom"`
+		ClearTelegram   bool   `json:"clear_telegram"`
+		ClearServerChan bool   `json:"clear_serverchan"`
+		ServerChan      *struct {
+			Enabled *bool  `json:"enabled"`
+			SendKey string `json:"sendkey"`
+			Channel string `json:"channel"`
+			NoIP    *bool  `json:"noip"`
+		} `json:"serverchan"`
 		Enabled         *bool   `json:"enabled"`
 		BarkKey         string  `json:"bark_key"`
 		BarkServer      string  `json:"bark_server"`
@@ -764,6 +773,32 @@ func (s *Server) handlePushPlusSave(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ClearTelegram {
 		cfg.Telegram = nil
+	}
+	if req.ClearServerChan {
+		cfg.ServerChan = nil
+	}
+	if req.ServerChan != nil {
+		if cfg.ServerChan == nil {
+			cfg.ServerChan = &serverChanConfig{}
+		}
+		if key := strings.TrimSpace(req.ServerChan.SendKey); key != "" {
+			if _, err := serverChanURL(key); err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()})
+				return
+			}
+			cfg.ServerChan.SendKey = key
+		}
+		cfg.ServerChan.Channel = strings.TrimSpace(req.ServerChan.Channel)
+		if req.ServerChan.NoIP != nil {
+			cfg.ServerChan.NoIP = *req.ServerChan.NoIP
+		}
+		if req.ServerChan.Enabled != nil {
+			cfg.ServerChan.Enabled = *req.ServerChan.Enabled
+		}
+		if cfg.ServerChan.Enabled && strings.TrimSpace(cfg.ServerChan.SendKey) == "" {
+			writeJSON(w, map[string]any{"error": "请先填写 Server酱 SendKey 再启用"})
+			return
+		}
 	}
 
 	// Handle Bark updates cleanly (accepts key-only OR full URL!)
@@ -993,6 +1028,18 @@ func (s *Server) handlePushPlusTest(w http.ResponseWriter, r *http.Request) {
 	nowStr := time.Now().Format("2006-01-02 15:04:05")
 
 	switch req.Channel {
+	case "serverchan":
+		if !cfg.serverChanConfigured() {
+			writeJSON(w, map[string]any{"error": "请先填写并保存 Server酱 SendKey"})
+			return
+		}
+		if err := sendServerChan(cfg.ServerChan, "CloudGrow · Server酱 测试", "这是一条测试消息。\n发送时间："+nowStr); err != nil {
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		svcLog("[推送] Server酱 测试推送发送成功")
+		writeJSON(w, map[string]any{"ok": true, "msg": "Server酱 测试推送已发送，请查看接收端"})
+		return
 	case "feishu":
 		if !cfg.feishuConfigured() {
 			writeJSON(w, map[string]any{"error": "请先填写并保存飞书 Webhook 地址"})
@@ -1107,6 +1154,13 @@ func (s *Server) handlePushPlusTest(w http.ResponseWriter, r *http.Request) {
 
 	// Default: test whichever configured channel(s) exist
 	var sentAny bool
+	if cfg.serverChanConfigured() {
+		if err := sendServerChan(cfg.ServerChan, "CloudGrow · 测试推送", "发送时间："+nowStr); err != nil {
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		sentAny = true
+	}
 	if cfg.feishuConfigured() {
 		if err := sendFeishu(cfg.Feishu, "CloudGrow · 测试推送", "发送时间："+nowStr, false); err != nil {
 			writeJSON(w, map[string]any{"error": err.Error()})

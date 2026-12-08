@@ -1,11 +1,13 @@
 # syntax=docker/dockerfile:1
 
 # ======================== Stage 1: Go Static Build ========================
-FROM golang:1.23-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS builder
 
 ARG GOPROXY=https://proxy.golang.org,direct
-ARG TARGETOS=linux
-ARG TARGETARCH=amd64
+# Redeclare BuildKit platform args without defaults. A default of amd64 would
+# override the actual target during multi-architecture builds.
+ARG TARGETOS
+ARG TARGETARCH
 
 ENV CGO_ENABLED=0 \
     GOOS=${TARGETOS} \
@@ -70,7 +72,9 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/cloudgrow /app/cloudgrow
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
-RUN chmod +x /app/cloudgrow /app/docker-entrypoint.sh
+COPY scripts/verify_container_arch.sh /app/verify_container_arch.sh
+RUN chmod +x /app/cloudgrow /app/docker-entrypoint.sh /app/verify_container_arch.sh \
+    && /app/verify_container_arch.sh /app/cloudgrow
 
 # 预装与当前 playwright-go 精确匹配的 Linux playwright-driver（容器启动零下载）
 RUN set -eux; \
@@ -78,7 +82,8 @@ RUN set -eux; \
       export PLAYWRIGHT_GO_NPM_REGISTRY="${PLAYWRIGHT_GO_NPM_REGISTRY:-https://registry.npmmirror.com}"; \
       export NODE_MIRROR="${NODE_MIRROR:-https://npmmirror.com/mirrors/node}"; \
     fi; \
-    /app/cloudgrow install-driver /app/third_party/playwright-driver
+    /app/cloudgrow install-driver /app/third_party/playwright-driver; \
+    /app/verify_container_arch.sh /app/cloudgrow /app/third_party/playwright-driver/node
 
 RUN mkdir -p /data
 VOLUME ["/data"]

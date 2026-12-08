@@ -16,7 +16,7 @@ import (
 //   - 改一行 JS 会让整段行号位移，diff 全是噪音
 //
 // 现在拆成 static/ 下的三个文件，用 go:embed 嵌进二进制。
-// 构建仍是 `go build ./cmd/hwcloud`，产物仍是单文件，部署方式不变。
+// 构建命令为 `go build ./cmd/cloudgrow`，静态资源随程序发布。
 //
 //go:embed static/*
 var staticFS embed.FS

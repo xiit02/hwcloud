@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	authIsLoginURL    = "https://auth.huaweicloud.com/authui/isLogin"
-	authCASGrowURL    = "https://auth.huaweicloud.com/authui/login?service=https%3A%2F%2Fgrow.developer.huaweicloud.com&locale=zh-cn"
-	authCASConsoleURL = "https://auth.huaweicloud.com/authui/login?service=https%3A%2F%2Fconsole.huaweicloud.com%2Fconsole%2F&locale=zh-cn"
-	devIsLoginURL     = "https://devdata.huaweicloud.com/index/islogin?callback=checklogin"
+	authIsLoginURL      = "https://auth.huaweicloud.com/authui/isLogin"
+	authCASGrowURL      = "https://auth.huaweicloud.com/authui/login?service=https%3A%2F%2Fgrow.developer.huaweicloud.com&locale=zh-cn"
+	authCASConsoleURL   = "https://auth.huaweicloud.com/authui/login?service=https%3A%2F%2Fconsole.huaweicloud.com%2Fconsole%2F&locale=zh-cn"
+	authCASDeveloperURL = "https://auth.huaweicloud.com/authui/login?service=https%3A%2F%2Fdeveloper.huaweicloud.com%2F&locale=zh-cn"
+	devIsLoginURL       = "https://devdata.huaweicloud.com/index/islogin?callback=checklogin"
 )
 
 func huaweiSession() (*huawei.Session, error) {
@@ -290,6 +291,16 @@ func keepAliveByBrowser(res *KeepAliveResult, headless bool) (*KeepAliveResult, 
 			time.Sleep(5 * time.Second)
 		}
 		_ = cPage.Close()
+	}
+
+	// Grow/console sessions are not the developer EUI identity used by practice sites.
+	// Refresh its CAS ticket as well before exporting browser cookies.
+	if dPage, perr := ctx.NewPage(); perr == nil {
+		_, _ = dPage.Goto(authCASDeveloperURL, playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+			Timeout:   playwright.Float(20000),
+		})
+		_ = dPage.Close()
 	}
 
 	for _, k := range []string{"domain_name", "iam_name", "memAlias", "memName", "username", "id"} {
@@ -639,7 +650,7 @@ func refreshByToken() (int, error) {
 	// 2. 如 SSO 有效，走真正的 CAS 换票入口（/authui/login?service=...）同时续活成长中心与华为云控制台！
 	targets := []string{}
 	if ssoOK {
-		targets = append(targets, authCASConsoleURL, authCASGrowURL, devIsLoginURL)
+		targets = append(targets, authCASConsoleURL, authCASGrowURL, authCASDeveloperURL, devIsLoginURL)
 	}
 	targets = append(targets, huawei.GrowBase)
 	for _, targetURL := range targets {

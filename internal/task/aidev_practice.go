@@ -33,7 +33,7 @@ func newAidevClient(sess *huawei.Session) (*aidevClient, error) {
 	if sess == nil {
 		return nil, fmt.Errorf("会话为空")
 	}
-	ck := sess.CookieHeader()
+	ck := sess.CookieHeaderForURL(aidevBase + "/api/v1/auth/huawei/eui-session")
 	if strings.TrimSpace(ck) == "" {
 		return nil, fmt.Errorf("账号 Cookie 为空，请先登录")
 	}

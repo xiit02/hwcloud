@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -85,10 +86,31 @@ type Server struct {
 	alertMu        sync.Mutex
 	offlineAlerted map[string]bool
 
+	gcBindMu    sync.RWMutex
+	gcBindCache map[string]gcBindSnapshot
+
 	sysMu           sync.Mutex
 	sysCacheAt      time.Time
 	cachedMemMB     int
 	cachedAutoStart bool
+}
+
+type gcSiteResult struct {
+	Done  bool   `json:"done"`
+	Bound bool   `json:"bound"`
+	User  string `json:"user,omitempty"`
+	Err   string `json:"err,omitempty"`
+}
+
+type gcBindSnapshot struct {
+	Round   string
+	Hoh     gcSiteResult
+	HohName any
+	HohBind any
+	Aidev   gcSiteResult
+	Harmony gcSiteResult
+	At      string
+	Eval    gitCodeBindEval
 }
 
 // jobState 是一次长任务执行的状态。
@@ -98,8 +120,8 @@ type jobState struct {
 	Name    string         `json:"name"`
 	Label   string         `json:"label"`
 	Running bool           `json:"running"`
-	Step    string         `json:"step"`      // 当前在做什么
-	Result  map[string]any `json:"result"`    // 最终结果
+	Step    string         `json:"step"`   // 当前在做什么
+	Result  map[string]any `json:"result"` // 最终结果
 	Error   string         `json:"error"`
 	Started time.Time      `json:"started"`
 	Ended   time.Time      `json:"ended"`
@@ -132,22 +154,23 @@ func NewServer(addr string) (*Server, error) {
 	}
 
 	s := &Server{
-		store:       store,
-		auth:        newAuth(),
-		addr:        addr,
-		pending:     map[string]pendingAccount{},
-		loginFailAt: map[string]time.Time{},
-		probeCache:  map[string]probeSnapshot{},
-		jobs:        map[string]*jobState{},
-		startedAt:     time.Now(),
-		quitCh:        make(chan struct{}),
-		kaIntervalMin: loadKeepAliveMinutes(),
-		kaResetCh:     make(chan struct{}, 1),
-		ssoStates:     map[string]SSOState{},
-		growCache:   map[string]growSnapshot{},
+		store:          store,
+		auth:           newAuth(),
+		addr:           addr,
+		pending:        map[string]pendingAccount{},
+		loginFailAt:    map[string]time.Time{},
+		probeCache:     map[string]probeSnapshot{},
+		jobs:           map[string]*jobState{},
+		startedAt:      time.Now(),
+		quitCh:         make(chan struct{}),
+		kaIntervalMin:  loadKeepAliveMinutes(),
+		kaResetCh:      make(chan struct{}, 1),
+		ssoStates:      map[string]SSOState{},
+		growCache:      map[string]growSnapshot{},
 		growLoading:    map[string]bool{},
 		stepCache:      map[string]map[string]StepStatus{},
 		offlineAlerted: map[string]bool{},
+		gcBindCache:    map[string]gcBindSnapshot{},
 	}
 
 	// 初始化调度器V2（支持多账号独立调度）
@@ -558,7 +581,12 @@ func (s *Server) refreshProbesAsync() {
 		}()
 		for _, a := range s.store.List() {
 			alive, username, remain, beans := s.probeAccountFull(a.ID)
+			// 如果刚在探测期间完成过手动/自动登录，绝不用更早的旧探测结果覆盖成假离线。
 			s.probeMu.Lock()
+			if cur, exists := s.probeCache[a.ID]; exists && cur.Alive && !alive && time.Since(cur.At) < 20*time.Second {
+				s.probeMu.Unlock()
+				continue
+			}
 			s.probeCache[a.ID] = probeSnapshot{
 				Alive: alive, Username: username, Remain: remain,
 				Beans: beans, At: time.Now(),
@@ -717,7 +745,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	})
 
 	writeJSON(w, map[string]any{
-		"ok": true,
+		"ok":      true,
 		"pending": true,
 		"account": map[string]any{
 			"id": id, "phone": req.Phone, "trusted": false,
@@ -863,8 +891,8 @@ func (s *Server) handleAccountAutoKeepAlive(w http.ResponseWriter, r *http.Reque
 
 // 从 map[string]any 里安全取值的小工具。
 // 直接写 v, _ := m["k"].(T) 到处都是，容易漏判 nil 造成误报。
-func boolOf(v any) bool   { b, _ := v.(bool); return b }
-func strOf(v any) string  { s, _ := v.(string); return s }
+func boolOf(v any) bool  { b, _ := v.(bool); return b }
+func strOf(v any) string { s, _ := v.(string); return s }
 
 // looksLikeSessionExpired 判断 GitCode 错误是否为会话过期。
 //
@@ -1105,6 +1133,7 @@ func (s *Server) keepAliveLoop() {
 			}
 			if !s.runKeepAlivePass(pass) {
 				due = time.Now().Add(1 * time.Minute)
+				lastTick = time.Now()
 				s.teleMu.Lock()
 				s.nextKeepAliveAt = due
 				s.teleMu.Unlock()
@@ -1112,6 +1141,7 @@ func (s *Server) keepAliveLoop() {
 			}
 			pass++
 			after := time.Now()
+			lastTick = after
 			due = after.Add(s.keepAliveInterval())
 			s.setKeepAliveCycle(after, due)
 		case <-s.kaResetCh:
@@ -1318,27 +1348,49 @@ func (s *Server) runKeepAlivePass(pass int) bool {
 }
 
 func (s *Server) tryImportRootState() {
-	if len(s.store.List()) > 0 { return }
+	if len(s.store.List()) > 0 {
+		return
+	}
 	rootState := filepath.Join(config.Root(), "state")
-	if _, err := os.Stat(filepath.Join(rootState, "cookies.json")); err != nil { return }
+	if _, err := os.Stat(filepath.Join(rootState, "cookies.json")); err != nil {
+		return
+	}
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()
-	if len(s.store.List()) > 0 { return }
+	if len(s.store.List()) > 0 {
+		return
+	}
 	prev := config.AccountID()
 	config.SetAccount("")
 	gs, err := huawei.NewGrowSession()
 	config.SetAccount(prev)
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	u, err := gs.UserInfo()
-	if err != nil || u == nil { return }
+	if err != nil || u == nil {
+		return
+	}
 	username := strings.TrimSpace(u.DomainName)
-	if username == "" { username = strings.TrimSpace(u.IAMName) }
-	if username == "" { username = strings.TrimSpace(u.ID) }
-	if username == "" { return }
+	if username == "" {
+		username = strings.TrimSpace(u.IAMName)
+	}
+	if username == "" {
+		username = strings.TrimSpace(u.ID)
+	}
+	if username == "" {
+		return
+	}
 	detectedID := account.SanitizeID(username)
-	if detectedID == "" { detectedID = "cg_" + time.Now().Format("20060102_150405") }
-	if _, err := s.store.Add(detectedID, ""); err != nil { return }
-	if err := task.SyncStateDir(rootState, filepath.Join(s.store.AccountDir(detectedID), "state")); err != nil { return }
+	if detectedID == "" {
+		detectedID = "cg_" + time.Now().Format("20060102_150405")
+	}
+	if _, err := s.store.Add(detectedID, ""); err != nil {
+		return
+	}
+	if err := task.SyncStateDir(rootState, filepath.Join(s.store.AccountDir(detectedID), "state")); err != nil {
+		return
+	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	_ = s.store.Update(detectedID, func(a *account.Account) { a.Trusted = true; a.TrustedAt = now; a.Alive = true; a.Username = username })
 	s.store.MarkChecked(detectedID, true, username, 0, "")
@@ -1346,9 +1398,19 @@ func (s *Server) tryImportRootState() {
 }
 
 func (s *Server) handleManualLogin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost { http.Error(w, "method not allowed", 405); return }
-	var req struct { ID string `json:"id"`; Password string `json:"password"`; AutoDetect bool `json:"auto_detect"` }
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil { http.Error(w, err.Error(), 400); return }
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	var req struct {
+		ID         string `json:"id"`
+		Password   string `json:"password"`
+		AutoDetect bool   `json:"auto_detect"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	id := textutil.CleanPhone(req.ID)
 	autoDetect := id == ""
 	s.loginMu.Lock()
@@ -1359,7 +1421,8 @@ func (s *Server) handleManualLogin(w http.ResponseWriter, r *http.Request) {
 		stagingDir := s.store.AccountDir(workID)
 		_ = os.RemoveAll(stagingDir)
 		if _, err := s.store.PrepareDir(workID); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "创建临时登录目录失败: " + err.Error()}); return
+			writeJSON(w, map[string]any{"ok": false, "error": "创建临时登录目录失败: " + err.Error()})
+			return
 		}
 		if len(s.store.List()) == 0 {
 			if data, err := os.ReadFile(filepath.Join(config.Root(), "state", "cookies.json")); err == nil && len(data) > 2 {
@@ -1369,7 +1432,10 @@ func (s *Server) handleManualLogin(w http.ResponseWriter, r *http.Request) {
 	} else {
 		var err error
 		workID, err = s.store.PrepareDir(id)
-		if err != nil { writeJSON(w, map[string]any{"ok": false, "error": err.Error()}); return }
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 		id = workID
 	}
 	prev := config.AccountID()
@@ -1377,22 +1443,34 @@ func (s *Server) handleManualLogin(w http.ResponseWriter, r *http.Request) {
 	username, err := task.LoginHuaweiUser(1800)
 	config.SetAccount(prev)
 	if err != nil {
-		if autoDetect { _ = os.RemoveAll(s.store.AccountDir(workID)) }
+		if autoDetect {
+			_ = os.RemoveAll(s.store.AccountDir(workID))
+		}
 		svcLog("[manual-login] %s 失败: %v", workID, err)
 		stage := "failed"
-		if strings.Contains(err.Error(), "超时") { stage = "timeout" }
+		if strings.Contains(err.Error(), "超时") {
+			stage = "timeout"
+		}
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "stage": stage})
 		return
 	}
 	if autoDetect {
 		detected := account.SanitizeID(username)
-		if detected == "" || detected == "未知用户" { detected = "cg_" + time.Now().Format("20060102_150405") }
+		if detected == "" || detected == "未知用户" {
+			detected = "cg_" + time.Now().Format("20060102_150405")
+		}
 		id = detected
 	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	password := textutil.CleanPassword(req.Password)
 	if _, ok := s.store.Get(id); ok {
-		_ = s.store.Update(id, func(a *account.Account) { a.Trusted = true; a.TrustedAt = now; if password != "" { a.Password = password } })
+		_ = s.store.Update(id, func(a *account.Account) {
+			a.Trusted = true
+			a.TrustedAt = now
+			if password != "" {
+				a.Password = password
+			}
+		})
 	} else if a, aerr := s.store.Add(id, password); aerr == nil && a != nil {
 		id = a.ID
 		_ = s.store.Update(id, func(a *account.Account) { a.Trusted = true; a.TrustedAt = now })
@@ -1402,6 +1480,7 @@ func (s *Server) handleManualLogin(w http.ResponseWriter, r *http.Request) {
 		_ = os.RemoveAll(s.store.AccountDir(workID))
 	}
 	s.store.MarkChecked(id, true, username, 0, "")
+	s.markAccountLiveCache(id, username, "Chrome 登录成功", 0)
 	s.setOfflineAlerted(id, false)
 	s.clearLoginCooldown(id)
 	svcLog("[manual-login] %s 登录成功：%s", id, username)
@@ -1458,7 +1537,6 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true})
 }
 
-
 // taskLabel 把任务名转成中文，用于日志和错误提示。
 // 与前端 index.go 里的 TASK_LABELS 保持一致。
 func taskLabel(name string) string {
@@ -1484,7 +1562,7 @@ func taskLabel(name string) string {
 	case "gitcode":
 		return "GitCode"
 	case "bindgitcode":
-		return "绑定GitCode"
+		return "Agent实践中心绑定"
 	case "event":
 		return "赛事"
 	case "keepalive":
@@ -1511,6 +1589,8 @@ func taskLabel(name string) string {
 		return "鸿蒙Star"
 	case "harmony-bind":
 		return "鸿蒙绑定"
+	case "aidev-bind":
+		return "AI云原生绑定"
 	case "harmony-tasks":
 		return "鸿蒙任务"
 	case "harmony-star":
@@ -2124,10 +2204,17 @@ func (s *Server) accountBatchDone(acctID, name string) (bool, int, int, error) {
 //   - 串行失败好定位：日志里能看清是哪个号在第几步挂的。
 //
 // 为什么不让前端循环调 startJob：
-//   前端循环只能点一个等一个，中途刷新页面就丢了；而且每个账号
-//   各占一个 job 条目，20 条上限一满就互相挤掉。这里合成一个 job，
-//   进度写进 Step，结果按账号聚合。
+//
+//	前端循环只能点一个等一个，中途刷新页面就丢了；而且每个账号
+//	各占一个 job 条目，20 条上限一满就互相挤掉。这里合成一个 job，
+//	进度写进 Step，结果按账号聚合。
 func (s *Server) startBatchJob(name string) (*jobState, error) {
+	// Reject before allocating a job or reporting an asynchronous start. Keep a
+	// snapshot so the set we validated is exactly the set this batch will run.
+	list := s.store.List()
+	if len(list) == 0 {
+		return nil, fmt.Errorf("暂无华为云账号，请先在「账号与会话」添加账号并登录")
+	}
 	s.jobMu.Lock()
 	for _, j := range s.jobs {
 		if j.Account == batchAllID && j.Name == name && j.Running {
@@ -2169,16 +2256,7 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 	s.jobMu.Unlock()
 
 	go func() {
-		list := s.store.List()
 		svcLog("[任务] ━━ 开始执行「%s」（共 %d 个账号）━━", taskLabel(name), len(list))
-		if len(list) == 0 {
-			s.finishJob(jobID, map[string]any{
-				"label": "全部 · " + taskLabel(name),
-				"ok":    false,
-				"msg":   "没有账号",
-			}, "没有账号")
-			return
-		}
 
 		// 按账号聚合结果，最后一次性写进 job.Result。
 		results := make([]batchAcctResult, 0, len(list))
@@ -2411,7 +2489,6 @@ func clipStr(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-
 // handleJobs 返回最近的任务状态，供前端轮询。
 //
 // 可选 ?id=<jobID> 只查单个。
@@ -2563,7 +2640,7 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 				id, taskLabel(name), ok, msg)
 			if !ok {
 				writeJSON(w, map[string]any{
-					"error": "账号离线，自动登录失败：" + msg,
+					"error":             "账号离线，自动登录失败：" + msg,
 					"auto_login_failed": true,
 				})
 				return
@@ -2654,7 +2731,7 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 	// 现在真正绕开锁，任何时候点都能秒回。
 	if name == "tasks" || name == "beans" || name == "session" ||
 		name == "harmony-tasks" || name == "harmony-star" || name == "harmony-daily" ||
-		name == "harmony-bind" || name == "harmony-star-run" || name == "labs" {
+		name == "harmony-star-run" || name == "labs" {
 		stateDir := filepath.Join(config.Root(), "accounts", id, "state")
 		sess, err := huawei.NewForAccount(stateDir)
 		if err != nil {
@@ -2662,9 +2739,7 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// 鸿蒙实践中心的三个任务都是纯协议、只碰 harmonybp 域，
-		// 和华为云成长中心那套状态互不干扰，所以同样走无锁分支 ——
-		// 否则一个 2 分钟的 dwell 计时会把整个面板的查询堵住。
+		// 鸿蒙实践中心的纯协议任务只碰 harmonybp 域，和其它长任务互不干扰。
 		switch name {
 		case "harmony-tasks":
 			list, err := task.HarmonyTasks(sess)
@@ -2714,17 +2789,6 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, res)
 			return
 
-		case "harmony-bind":
-			// 绑定 GitCode 到鸿蒙实践中心（GitCode Star 任务的前置条件）。
-			// 需要 GitCode 会话 + 有头浏览器，详见 internal/task/harmony_bind.go。
-			res, err := task.HarmonyBindGitCode(sess, stateDir, false)
-			if err != nil {
-				writeJSON(w, map[string]any{"error": err.Error()})
-				return
-			}
-			writeJSON(w, res)
-			return
-
 		case "labs":
 			// 只读：列出有剩余免费名额的实验
 			labs, err := task.ListLabs(false, filepath.Join(config.Root(), "accounts", id, "state", "cookies.json"), 12)
@@ -2767,11 +2831,11 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 			if perr != nil {
 				if e, ok := cachedPointsEntry(id); ok {
 					writeJSON(w, map[string]any{
-						"beans":    e.Points,
-						"username": "",
-						"stale":    true,
+						"beans":     e.Points,
+						"username":  "",
+						"stale":     true,
 						"cached_at": e.At.Format("2006-01-02 15:04"),
-						"msg":      "现查失败（" + perr.Error() + "），显示 " + e.At.Format("01-02 15:04") + " 的缓存值",
+						"msg":       "现查失败（" + perr.Error() + "），显示 " + e.At.Format("01-02 15:04") + " 的缓存值",
 					})
 					return
 				}
@@ -2818,17 +2882,17 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 						limit = *t.TaskLimit
 					}
 					list = append(list, map[string]any{
-						"title":        t.Title,
-						"tag":          t.TaskTag,
-						"cycle":        t.CycleType,
-						"degree":       cycleDegree(t.CycleType),
-						"bonus":        t.Points,
-						"done":         done,
-						"times":        completed,
-						"limit":        limit,
-						"url":          t.URL,
-						"description":  t.Description,
-						"category":     t.CategoryName,
+						"title":       t.Title,
+						"tag":         t.TaskTag,
+						"cycle":       t.CycleType,
+						"degree":      cycleDegree(t.CycleType),
+						"bonus":       t.Points,
+						"done":        done,
+						"times":       completed,
+						"limit":       limit,
+						"url":         t.URL,
+						"description": t.Description,
+						"category":    t.CategoryName,
 					})
 				}
 				writeJSON(w, map[string]any{"tasks": list, "backend": "grow-new"})
@@ -2844,7 +2908,7 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			writeJSON(w, map[string]any{
-				"error": "读取会话失败：" + gerr.Error(),
+				"error":   "读取会话失败：" + gerr.Error(),
 				"backend": "grow-new",
 			})
 			return
@@ -2970,81 +3034,13 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 			return res
 
 		case "bindgitcode":
-			// 把 GitCode 账号绑定到华为云。
-			//
-			// 为什么要单独一步：**GitCode 登录成功 ≠ 绑定成功**。
-			// 登录只是拿到 GitCode 的会话（能访问 gitcode.com），
-			// 绑定是华为云侧的一条记录（GitCode 用户名 ↔ 华为云账号）。
-			// 不绑定的话，Issue 发得再多成长中心也一直显示未完成。
-			//
-			// 之前的 bug：「保存并登录」只做了登录，没做绑定，
-			// 弹窗却说「GitCode 登录成功」，用户以为万事大吉，
-			// 实际绑定状态一直是 unbound。
-			if acc.GitCodeUser == "" {
-				return map[string]any{"error": "未设置 GitCode 用户名，请先填写"}
-			}
-			// 用户名是手机号时，先从 GitCode 会话里自动抓真实用户名。
-			// 用户填手机号能登录（GitCode 支持），但绑定要的是用户名。
-			// 这里直接帮他换掉，不用他手动改。
-			bindUser := acc.GitCodeUser
-			if isPhoneLike(bindUser) {
-				if u, uerr := task.FetchGitCodeUsername(); uerr == nil && u != "" {
-					bindUser = u
-					_ = s.store.Update(id, func(a *account.Account) {
-						a.GitCodeUser = u
-					})
-				} else {
-					return map[string]any{
-						"error": fmt.Sprintf(
-							"GitCode 用户名填的是手机号（%s），且自动获取用户名失败：%v。"+
-								"请到 GitCode 账号设置页复制用户名后重新填写。",
-							bindUser, uerr),
-						"need_username": true,
-					}
-				}
-			}
-			res, err := task.HohBind(bindUser)
-			if err != nil {
-				// 把后端的 404「gitcode user not found」翻译成用户能懂的话
-				if strings.Contains(err.Error(), "gitcode user not found") {
-					return map[string]any{
-						"error": fmt.Sprintf(
-							"GitCode 上找不到用户「%s」。请确认：\n"+
-								"1. 用户名拼写正确（不是手机号、不是邮箱）\n"+
-								"2. 该 GitCode 账号已存在\n"+
-								"用户名在个人主页地址里：gitcode.com/<用户名>",
-							acc.GitCodeUser),
-						"need_username": true,
-					}
-				}
-				return map[string]any{"error": "绑定失败: " + err.Error()}
-			}
-			// HohBind 内部已经复核过一次；这里再根据结果给出明确结论，
-			// 不能只看接口有没有报错 —— 接口返回 200 但没写进去是有的。
-			bound, _ := res["bound"].(bool)
-			if !bound {
-				msg := "绑定接口调用成功，但华为云侧没有查到绑定记录"
-				if b, ok := res["binding"]; ok && b != nil {
-					msg = fmt.Sprintf("绑定记录异常：%v", b)
-				}
-				return map[string]any{
-					"error":   msg,
-					"bound":   false,
-					"binding": res["binding"],
-					"raw":     res["response"],
-				}
-			}
-			// 绑定成功：把状态写回账号，前端不用再查一次。
-			// 早先只返回给前端，账号里的 gitcode_bind_state 还是旧值，
-			// 导致绑定成功后列表仍显示「未绑定」。
-			now := time.Now().Format("2006-01-02 15:04:05")
-			_ = s.store.Update(id, func(a *account.Account) {
-				a.GitCodeUser = bindUser
-				a.GitCodeBindState = "bound"
-				a.GitCodeBindMsg = ""
-				a.GitCodeBindAt = now
-			})
-			return res
+			return s.runSiteOAuthBind(id, acc, task.HohBindGitCodeOAuth)
+
+		case "harmony-bind":
+			return s.runSiteOAuthBind(id, acc, task.HarmonyBindGitCode)
+
+		case "aidev-bind":
+			return s.runSiteOAuthBind(id, acc, task.AidevBindGitCode)
 
 		case "event":
 			// 开发者赛事：报名 + 提交作品。
@@ -3264,20 +3260,19 @@ func (s *Server) handleNoVNC(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
-
-//
 // 为什么需要这个接口：GitCode 登录要过滑块，而浏览器跑在服务器的 Xvfb 上。
 // 用户看不到画面就无从操作，也不知道端口和密码。以前这些信息只写在
 // docs/VNC与验证码.md 里，用户卡住时根本想不到去翻文档。
 //
 // 返回字段：
-//   available   VNC 是否可用（x11vnc 在监听）
-//   port        端口（默认 5901）
-//   password    密码明文。x11vnc 的 -rfbauth 文件是 DES 加密的，
-//               无法反解，所以这里读的是部署时写在环境变量或文件里的明文副本
-//   password_source  密码从哪来（方便排障）
-//   tunnel_cmd  SSH 隧道命令，前端直接展示给用户复制
-//   display     对应的 X display
+//
+//	available   VNC 是否可用（x11vnc 在监听）
+//	port        端口（默认 5901）
+//	password    密码明文。x11vnc 的 -rfbauth 文件是 DES 加密的，
+//	            无法反解，所以这里读的是部署时写在环境变量或文件里的明文副本
+//	password_source  密码从哪来（方便排障）
+//	tunnel_cmd  SSH 隧道命令，前端直接展示给用户复制
+//	display     对应的 X display
 //
 // 安全：这个接口在 requireAuth 后面，只有登录面板的管理员能读。
 // VNC 本身只监听 127.0.0.1，外部必须经 SSH 隧道，所以密码即使泄露
@@ -3777,7 +3772,6 @@ func (s *Server) handleTimers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status)
 }
 
-
 // ===== 认证接口 =====
 
 // handleAuthState 返回认证状态。
@@ -3936,7 +3930,10 @@ func (s *Server) handleAuthUsers(w http.ResponseWriter, r *http.Request) {
 func setCookie(w http.ResponseWriter, r *http.Request, tok string) {
 	name, maxAge, httpOnly, secure, path, sameSite := cookieOpts()
 	isHTTPS := r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
-	if !isHTTPS { secure = false; sameSite = http.SameSiteLaxMode }
+	if !isHTTPS {
+		secure = false
+		sameSite = http.SameSiteLaxMode
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
 		Value:    tok,
@@ -4080,9 +4077,9 @@ func (s *Server) handleCamoufoxLogin(w http.ResponseWriter, r *http.Request) {
 	// 没有「选择其他验证方式」链接，代码跳过切通道后直接报已发送）。
 	if res.Stage == "sms_not_sent" {
 		writeJSON(w, map[string]any{
-			"stage":   "sms_not_sent",
-			"error":   "短信未发出：页面没触发发码请求，请重试",
-			"retry":   true,
+			"stage": "sms_not_sent",
+			"error": "短信未发出：页面没触发发码请求，请重试",
+			"retry": true,
 		})
 		return
 	}
@@ -4329,6 +4326,7 @@ func (s *Server) autoLoginLocked(id, reason string) (bool, string) {
 		uname = s.currentUsername(id)
 	}
 	s.store.MarkChecked(id, true, uname, 0, "")
+	s.markAccountLiveCache(id, uname, "自动重登恢复成功", 0)
 	_ = s.store.Update(id, func(a *account.Account) {
 		if !a.Trusted {
 			a.Trusted = true
@@ -4363,6 +4361,7 @@ func (s *Server) ensureAlive(id, reason string) (bool, string) {
 	s.loginMu.Unlock()
 	if kaErr == nil && kaRes != nil && kaRes.After == "alive" {
 		s.store.MarkChecked(id, true, kaRes.Username, 0, "")
+		s.markAccountLiveCache(id, kaRes.Username, "续期恢复成功", 0)
 		s.setOfflineAlerted(id, false)
 		svcLog("[保活] %s 续期恢复成功（耗时 %s）", id, time.Since(t0).Round(time.Second))
 		return true, ""
@@ -4777,15 +4776,17 @@ func (s *Server) runHarmonyStarBrowserWithRelogin(sess *huawei.Session, stateDir
 // runHarmonyStarWithRelogin 跑鸿蒙 Star，GitCode 会话过期时自动重登一次。
 //
 // 为什么必须在这里重登：
-//   GITCODE_ACCESS_TOKEN 是 exp - iat = 24h 的 JWT，每天定时跑必然过期。
-//   实测 2026-11-05 09:35 的定时任务四个账号全部
-//   `star 接口 HTTP 401: {"error_code":420,"error_code_name":"NOT_LOGIN_ERROR"}`。
+//
+//	GITCODE_ACCESS_TOKEN 是 exp - iat = 24h 的 JWT，每天定时跑必然过期。
+//	实测 2026-11-05 09:35 的定时任务四个账号全部
+//	`star 接口 HTTP 401: {"error_code":420,"error_code_name":"NOT_LOGIN_ERROR"}`。
 //
 // 为什么不能在 RunHarmonyStar 里重登：
-//   那个函数是从无锁分支调进来的，而 LoginGitCodeAuto 走的是
-//   config.GitCodeProfileDir()（进程级全局）。全局账号没设置时会写到
-//   错误账号的 profile 里（见 hwcloud-account-context-leak）。
-//   runDaily 是在 withAccount 内执行的，此时全局账号是对的，可以安全重登。
+//
+//	那个函数是从无锁分支调进来的，而 LoginGitCodeAuto 走的是
+//	config.GitCodeProfileDir()（进程级全局）。全局账号没设置时会写到
+//	错误账号的 profile 里（见 hwcloud-account-context-leak）。
+//	runDaily 是在 withAccount 内执行的，此时全局账号是对的，可以安全重登。
 //
 // 重登失败不阻塞其它任务 —— 只把失败信息带回去。
 func (s *Server) runHarmonyStarWithRelogin(sess *huawei.Session, stateDir string) (map[string]any, error) {
@@ -5336,24 +5337,6 @@ issueStep:
 	return out
 }
 
-// weeklyMissionDone 判断标题含 kw 的任务是否已完成。
-//
-// 2026-11-23：旧 devdata 任务接口已下线，本函数不再被业务调用。
-// 保留它只是为了防止外部/历史代码引用时编译失败；新代码一律用
-// loadGrowState + task_tag 精确判定（见 grow_tasks.go）。
-func (s *Server) weeklyMissionDone(kw string) bool {
-	st := loadGrowState()
-	if !st.OK {
-		return false
-	}
-	for _, t := range st.Tasks {
-		if strings.Contains(t.Title, kw) && t.Finished() {
-			return true
-		}
-	}
-	return false
-}
-
 // summarizeSteps 把多步执行结果汇总成一句话 + 明细。
 //
 // 「待人工」与「失败」必须分开统计：
@@ -5409,12 +5392,15 @@ func needsManual(st map[string]any) bool {
 	return false
 }
 
-// handleGitCodeCreds 设置账号的 GitCode 账密。
+var verifyGitCodeCredentials = task.VerifyGitCodeCredentials
+
+// handleGitCodeCreds verifies a fresh login before committing any credentials.
 //
 // 为什么存账密而不是只存 token：
-//   GitCode 的 access token 会被服务端不定期作废（cookie 里 expires
-//   写着 2027 年，实际已经 401）。只存 token 的话失效就得人工重登；
-//   存账密才能在失效时自动重登，提 Issue 这种周常任务才不会断。
+//
+//	GitCode 的 access token 会被服务端不定期作废（cookie 里 expires
+//	写着 2027 年，实际已经 401）。只存 token 的话失效就得人工重登；
+//	存账密才能在失效时自动重登，提 Issue 这种周常任务才不会断。
 func (s *Server) handleGitCodeCreds(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", 405)
@@ -5425,7 +5411,11 @@ func (s *Server) handleGitCodeCreds(w http.ResponseWriter, r *http.Request) {
 		User     string `json:"user"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if !sameOrigin(r) {
+		writeJSONStatus(w, http.StatusForbidden, map[string]any{"error": "跨站请求被拒绝"})
+		return
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
@@ -5442,40 +5432,269 @@ func (s *Server) handleGitCodeCreds(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"error": "账号不存在"})
 		return
 	}
-	if req.Password == "" && acc.GitCodePass == "" {
-		writeJSON(w, map[string]any{"error": "请输入 GitCode 密码"})
+	if req.Password == "" && req.User != acc.GitCodeUser {
+		writeJSON(w, map[string]any{"error": "更换 GitCode 用户名时请同时输入密码"})
 		return
 	}
-	_ = s.store.Update(req.ID, func(a *account.Account) {
-		a.GitCodeUser = req.User
-		if req.Password != "" {
-			a.GitCodePass = req.Password
+	// Serialize with account tasks and verification requests. Do not publish the
+	// candidate password to account.json before the remote login accepts it.
+	var result map[string]any
+	if !s.withAccountTry(req.ID, func() any {
+		current, exists := s.store.Get(req.ID)
+		if !exists {
+			result = map[string]any{"error": "账号不存在"}
+			return nil
 		}
-		// 换了用户名，之前的绑定状态就不作数了，清掉重新查
-		a.GitCodeBindState = ""
-		a.GitCodeBindMsg = ""
-	})
-	writeJSON(w, map[string]any{"ok": true})
+		password := req.Password
+		if password == "" {
+			password = current.GitCodePass
+		}
+		if password == "" {
+			result = map[string]any{"error": "请输入 GitCode 密码"}
+			return nil
+		}
+		login, err := verifyGitCodeCredentials(req.User, password, 180)
+		if err != nil {
+			result = map[string]any{"error": err.Error(), "credentials_saved": false}
+			return nil
+		}
+		storage, valid := login["verified_storage_state"].([]byte)
+		if !valid || !json.Valid(storage) {
+			result = map[string]any{"error": "GitCode 登录验证未返回有效会话，凭据未保存", "credentials_saved": false}
+			return nil
+		}
+		username, _ := login["username"].(string)
+		username = textutil.CleanUsername(strings.TrimPrefix(username, "@"))
+		if username == "" {
+			username = req.User
+		}
+		// Only the successful, isolated login is allowed to replace active state.
+		if err := fsutil.WriteFileAtomic(config.GitCodeStateFile(), storage, 0o600); err != nil {
+			result = map[string]any{"error": "GitCode 会话保存失败，凭据未更新", "credentials_saved": false}
+			return nil
+		}
+		if err := s.store.Update(req.ID, func(a *account.Account) {
+			if a.GitCodeUser != username {
+				a.GitCodeBindState = ""
+				a.GitCodeBindMsg = ""
+				a.GitCodeBindAt = ""
+			}
+			a.GitCodeUser = username
+			a.GitCodePass = password
+		}); err != nil {
+			result = map[string]any{"error": "GitCode 凭据保存失败", "credentials_saved": false}
+			return nil
+		}
+		s.gcBindMu.Lock()
+		delete(s.gcBindCache, req.ID)
+		s.gcBindMu.Unlock()
+		result = map[string]any{"ok": true, "credentials_verified": true, "credentials_saved": true, "gitcode_username": username, "msg": "GitCode 登录验证成功，凭据已保存"}
+		return nil
+	}) {
+		result = map[string]any{"error": "有账号任务正在执行，请稍后重试；本次凭据未保存", "credentials_saved": false}
+	}
+	writeJSON(w, result)
 }
 
-// handleGitCodeBindState 查询某个账号的 GitCode → 华为云绑定状态。
-//
-// 为什么单独做这个接口：面板上原来只显示「GitCode: fewfeng」，
-// 那只代表存了用户名，**不代表华为云认了这个绑定**。
-// 没绑定的话 Issue 发得再多成长中心也显示未完成，
-// 用户完全看不出来问题在哪。
-//
-// 返回：
-//
-//	state   bound | unbound | error | unknown
-//	msg     失败原因或说明
-//	at      查询时间
-//
-// 结果会写回账号，下次 /api/accounts 直接带出来，不用每次都查。
+// handleGitCodeBindState 查询某个账号的 GitCode → 华为云三站绑定状态：
+//  1. Agent 实践中心 (hands-on-agent)
+//  2. AI 云原生实践中心 (aidevbp)
+//  3. 鸿蒙实践中心 (harmonybp)
+type gitCodeBindEval struct {
+	State string
+	Msg   string
+}
+
+type siteBindInput struct {
+	Label string
+	Hint  string
+	Bound bool
+	User  string
+	Err   error
+}
+
+var bindHTTPStatusRE = regexp.MustCompile(`(?i)\bHTTP(?:/[0-9.]+)?\s+([1-5][0-9]{2})\b`)
+var bindUnauthorizedRE = regexp.MustCompile(`(?i)\bunauthorized\b`)
+
+func formatBindErrMsg(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	// Cached site errors may already be formatted before aggregation. Keep this
+	// formatter idempotent so refreshes cannot repeatedly wrap the same message.
+	for _, prefix := range []string{"目标站点服务暂时不可用", "目标站点接口响应超时", "目标站点认证失败"} {
+		if strings.HasPrefix(msg, prefix) {
+			return msg
+		}
+	}
+	low := strings.ToLower(msg)
+	// Classify transport/server failures before authentication. “会话接口” is
+	// an endpoint name, not evidence that the Huawei Cloud login has expired.
+	status := bindHTTPStatusRE.FindStringSubmatch(msg)
+	if len(status) > 1 && strings.HasPrefix(status[1], "5") {
+		return fmt.Sprintf("目标站点服务暂时不可用（HTTP %s），请稍后重试；原始错误：%s", status[1], msg)
+	}
+	if strings.Contains(low, "deadline exceeded") || strings.Contains(low, "timeout") || strings.Contains(msg, "超时") {
+		return "目标站点接口响应超时，请稍后重试；原始错误：" + msg
+	}
+	if strings.Contains(low, "bad gateway") || strings.Contains(low, "service unavailable") || strings.Contains(low, "gateway timeout") {
+		return "目标站点服务暂时不可用，请稍后重试；原始错误：" + msg
+	}
+	if (len(status) > 1 && status[1] == "401") || bindUnauthorizedRE.MatchString(msg) ||
+		strings.Contains(low, "invalid_token") || strings.Contains(low, "token expired") ||
+		strings.Contains(msg, "会话失效") || strings.Contains(msg, "会话过期") || strings.Contains(msg, "未登录") {
+		return "目标站点认证失败，请核对该站点登录状态（不据此判定华为云主站登录状态）；原始错误：" + msg
+	}
+	return msg
+}
+
+func evaluateGitCodeBindSites(localUser string, sites []siteBindInput) gitCodeBindEval {
+	localUser = strings.TrimSpace(localUser)
+	var boundNames, unboundNames, errNames []string
+	for _, s := range sites {
+		if s.Bound {
+			u := strings.TrimSpace(s.User)
+			if localUser != "" && u != "" && !strings.EqualFold(u, localUser) {
+				return gitCodeBindEval{
+					State: "mismatch",
+					Msg:   fmt.Sprintf("%s绑定的 GitCode 是 %s，但本账号存的是 %s，请核对是否用错号", s.Label, u, localUser),
+				}
+			}
+			boundNames = append(boundNames, s.Label)
+		} else if s.Err != nil {
+			errNames = append(errNames, s.Label)
+		} else {
+			unboundNames = append(unboundNames, s.Label)
+		}
+	}
+
+	// The handler aggregates only completed sites. Fewer than three results
+	// means the remaining checks are still pending, never “all sites bound”.
+	if len(sites) < 3 {
+		parts := []string{fmt.Sprintf("正在核对三站绑定状态（已完成 %d/3）", len(sites))}
+		if len(boundNames) > 0 {
+			parts = append(parts, "已确认绑定："+strings.Join(boundNames, "、"))
+		}
+		if len(unboundNames) > 0 {
+			parts = append(parts, "已确认未绑定："+strings.Join(unboundNames, "、"))
+		}
+		if len(errNames) > 0 {
+			parts = append(parts, "查询异常："+strings.Join(errNames, "、")+"（请重试查询）")
+		}
+		return gitCodeBindEval{State: "info", Msg: strings.Join(parts, "；")}
+	}
+	if len(boundNames) == len(sites) && len(sites) > 0 {
+		return gitCodeBindEval{
+			State: "bound",
+			Msg:   "Agent、AI 云原生、鸿蒙三处实践中心均已绑定",
+		}
+	}
+	if len(boundNames) > 0 {
+		var missing []string
+		if len(unboundNames) > 0 {
+			missing = append(missing, "未绑定："+strings.Join(unboundNames, "、")+"（仅这些站点需点对应「OAuth 绑定」补齐）")
+		}
+		if len(errNames) > 0 {
+			missing = append(missing, "查询异常："+strings.Join(errNames, "、")+"（状态暂未知，请重试查询，无需据此重复绑定）")
+		}
+		return gitCodeBindEval{
+			State: "partial",
+			Msg:   fmt.Sprintf("已绑定 %s；%s", strings.Join(boundNames, "、"), strings.Join(missing, "；")),
+		}
+	}
+	if len(errNames) > 0 {
+		var firstErr error
+		for _, s := range sites {
+			if s.Err != nil {
+				firstErr = s.Err
+				break
+			}
+		}
+		msg := fmt.Sprintf("绑定状态查询异常（%s：%s），请重试查询", strings.Join(errNames, "、"), formatBindErrMsg(firstErr))
+		if len(unboundNames) > 0 {
+			msg += "；已确认未绑定：" + strings.Join(unboundNames, "、") + "（仅这些站点需点对应「OAuth 绑定」补齐）"
+		}
+		return gitCodeBindEval{State: "error", Msg: msg}
+	}
+	return gitCodeBindEval{
+		State: "unbound",
+		Msg:   "三处实践中心均未绑定 GitCode —— 对应平台的 Issue / Star 不会计入成长中心",
+	}
+}
+
+func (s *Server) runSiteOAuthBind(id string, acc *account.Account, bindFn func(*huawei.Session, string, bool) (map[string]any, error)) map[string]any {
+	stateDir := filepath.Join(config.Root(), "accounts", id, "state")
+	sess, err := task.PreparePracticeSession(stateDir)
+	if err != nil {
+		return map[string]any{"error": "读取华为云会话失败: " + err.Error()}
+	}
+	// 若尚未保存过 gitcode_state.json 且已存账密，先自动登录 GitCode。
+	if _, statErr := os.Stat(filepath.Join(stateDir, "gitcode_state.json")); statErr != nil {
+		if acc.GitCodeUser == "" || acc.GitCodePass == "" {
+			return map[string]any{"error": "请先在下方填写 GitCode 用户名与密码并点「保存并登录」"}
+		}
+		if _, lerr := task.LoginGitCodeAuto(acc.GitCodeUser, acc.GitCodePass, 180); lerr != nil {
+			return map[string]any{"error": "GitCode 自动登录失败: " + lerr.Error()}
+		}
+	}
+
+	res, err := bindFn(sess, stateDir, false)
+	if err != nil && task.IsGitCodeOAuthNeedLogin(err) && acc.GitCodeUser != "" && acc.GitCodePass != "" {
+		if _, lerr := task.LoginGitCodeAuto(acc.GitCodeUser, acc.GitCodePass, 180); lerr == nil {
+			res, err = bindFn(sess, stateDir, false)
+		}
+	}
+	if err != nil {
+		return map[string]any{"error": err.Error()}
+	}
+	if okVal, hasOK := res["ok"].(bool); hasOK && !okVal {
+		msg := strings.TrimSpace(strOf(res["msg"]))
+		if msg == "" {
+			msg = "OAuth 绑定未完成"
+		}
+		res["error"] = msg
+	}
+	return res
+}
+
+func (s *Server) snapshotGitCodeDetail(id string) map[string]any {
+	s.gcBindMu.RLock()
+	snap, ok := s.gcBindCache[id]
+	s.gcBindMu.RUnlock()
+	if !ok || (!snap.Hoh.Done && !snap.Aidev.Done && !snap.Harmony.Done) {
+		return nil
+	}
+	return map[string]any{
+		"at":            snap.At,
+		"hoh_done":      snap.Hoh.Done,
+		"hoh_bound":     snap.Hoh.Bound,
+		"hoh_user":      snap.Hoh.User,
+		"hoh_err":       snap.Hoh.Err,
+		"aidev_done":    snap.Aidev.Done,
+		"aidev_bound":   snap.Aidev.Bound,
+		"aidev_user":    snap.Aidev.User,
+		"aidev_err":     snap.Aidev.Err,
+		"harmony_done":  snap.Harmony.Done,
+		"harmony_bound": snap.Harmony.Bound,
+		"harmony_user":  snap.Harmony.User,
+		"harmony_err":   snap.Harmony.Err,
+	}
+}
+
 func (s *Server) handleGitCodeBindState(w http.ResponseWriter, r *http.Request) {
+	const bindCheckTimeout = 20 * time.Second
 	id := r.URL.Query().Get("id")
 	if id == "" {
 		writeJSON(w, map[string]any{"error": "缺少 id"})
+		return
+	}
+	site := strings.TrimSpace(r.URL.Query().Get("site"))
+	round := strings.TrimSpace(r.URL.Query().Get("round"))
+	switch site {
+	case "", "hoh", "aidev", "harmony":
+	default:
+		http.Error(w, "unknown site", http.StatusBadRequest)
 		return
 	}
 	acc, ok := s.store.Get(id)
@@ -5491,67 +5710,158 @@ func (s *Server) handleGitCodeBindState(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// HohStatus 要读华为云会话，必须包在 withAccountTry 里切到对应账号目录；
-	// 若当前账号正在登录或执行任务，立即提示而不是阻塞到前端超时。
-	var res map[string]any
-	var err error
-	if !s.withAccountTry(id, func() any {
-		res, err = task.HohStatus()
-		return nil
-	}) {
-		writeJSON(w, map[string]any{
-			"state": "unknown",
-			"msg":   "当前账号正在执行登录或任务，请稍候完成后再查询绑定状态",
-		})
-		return
+	if round != "" {
+		s.gcBindMu.Lock()
+		if s.gcBindCache == nil {
+			s.gcBindCache = map[string]gcBindSnapshot{}
+		}
+		cur := s.gcBindCache[id]
+		if cur.Round != round {
+			cur.Round = round
+			cur.Hoh.Done = false
+			cur.Aidev.Done = false
+			cur.Harmony.Done = false
+			s.gcBindCache[id] = cur
+		}
+		s.gcBindMu.Unlock()
 	}
+
+	// 支持单站独立快速查询（site=hoh|aidev|harmony），避免某一站点官方超时拖慢全部三站结果。
+	checkHoh := site == "" || site == "hoh"
+	checkAidev := site == "" || site == "aidev"
+	checkHarmony := site == "" || site == "harmony"
+
+	stateDir := filepath.Join(config.Root(), "accounts", id, "state")
+	var (
+		hohRes     map[string]any
+		hohErr     error
+		aidevBound bool
+		aidevUser  string
+		aidevErr   error
+		hmBound    bool
+		hmUser     string
+		hmErr      error
+		wg         sync.WaitGroup
+	)
+	if checkHoh {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sess, serr := task.PreparePracticeSession(stateDir)
+			if serr != nil {
+				hohErr = serr
+				return
+			}
+			hohRes, hohErr = task.HohStatusForSessionTimeout(sess, bindCheckTimeout)
+		}()
+	}
+	if checkAidev {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sess, serr := task.PreparePracticeSession(stateDir)
+			if serr != nil {
+				aidevErr = serr
+				return
+			}
+			aidevBound, aidevUser, aidevErr = task.AidevBindStatusTimeout(sess, bindCheckTimeout)
+		}()
+	}
+	if checkHarmony {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sess, serr := task.PreparePracticeSession(stateDir)
+			if serr != nil {
+				hmErr = serr
+				return
+			}
+			hmBound, hmUser, hmErr = task.HarmonyBindStatusTimeout(sess, bindCheckTimeout)
+		}()
+	}
+	wg.Wait()
 
 	now := time.Now().Format("2006-01-02 15:04:05")
 
-	if err != nil {
-		// 会话失效是最常见的原因，直接说清楚，别让用户猜
-		msg := err.Error()
-		if strings.Contains(msg, "会话") || strings.Contains(msg, "登录") ||
-			strings.Contains(msg, "cookie") || strings.Contains(msg, "401") {
-			msg = "华为云会话失效，无法查询绑定状态：" + msg
+	s.gcBindMu.Lock()
+	if s.gcBindCache == nil {
+		s.gcBindCache = map[string]gcBindSnapshot{}
+	}
+	snap := s.gcBindCache[id]
+	if checkHoh {
+		hohBound := false
+		hohUser := ""
+		var hohUsername any
+		var hohBinding any
+		if hohErr == nil && hohRes != nil {
+			hohBound, _ = hohRes["bound"].(bool)
+			hohUsername = hohRes["username"]
+			hohBinding = hohRes["binding"]
+			if b, ok := hohRes["binding"].(map[string]any); ok {
+				hohUser, _ = b["gitcode_username"].(string)
+			}
 		}
+		snap.Hoh = gcSiteResult{Done: true, Bound: hohBound, User: hohUser, Err: formatBindErrMsg(hohErr)}
+		snap.HohName = hohUsername
+		snap.HohBind = hohBinding
+	}
+	if checkAidev {
+		snap.Aidev = gcSiteResult{Done: true, Bound: aidevBound, User: aidevUser, Err: formatBindErrMsg(aidevErr)}
+	}
+	if checkHarmony {
+		snap.Harmony = gcSiteResult{Done: true, Bound: hmBound, User: hmUser, Err: formatBindErrMsg(hmErr)}
+	}
+
+	var inputs []siteBindInput
+	toErr := func(msg string) error {
+		if msg == "" {
+			return nil
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	if snap.Hoh.Done {
+		inputs = append(inputs, siteBindInput{Label: "Agent 实践中心", Bound: snap.Hoh.Bound, User: snap.Hoh.User, Err: toErr(snap.Hoh.Err)})
+	}
+	if snap.Aidev.Done {
+		inputs = append(inputs, siteBindInput{Label: "AI 云原生实践中心", Bound: snap.Aidev.Bound, User: snap.Aidev.User, Err: toErr(snap.Aidev.Err)})
+	}
+	if snap.Harmony.Done {
+		inputs = append(inputs, siteBindInput{Label: "鸿蒙实践中心", Bound: snap.Harmony.Bound, User: snap.Harmony.User, Err: toErr(snap.Harmony.Err)})
+	}
+	eval := evaluateGitCodeBindSites(acc.GitCodeUser, inputs)
+	snap.At = now
+	snap.Eval = eval
+	allDone := snap.Hoh.Done && snap.Aidev.Done && snap.Harmony.Done
+	s.gcBindCache[id] = snap
+	s.gcBindMu.Unlock()
+
+	if allDone {
 		_ = s.store.Update(id, func(a *account.Account) {
-			a.GitCodeBindState = "error"
-			a.GitCodeBindMsg = msg
+			a.GitCodeBindState = eval.State
+			a.GitCodeBindMsg = eval.Msg
 			a.GitCodeBindAt = now
 		})
-		writeJSON(w, map[string]any{"state": "error", "msg": msg, "at": now})
-		return
 	}
-
-	bound, _ := res["bound"].(bool)
-	state := "unbound"
-	msg := "GitCode 账号未绑定到该华为云账号 —— Issue / Star 不会计入成长中心任务"
-	if bound {
-		state = "bound"
-		msg = ""
-	}
-
-	// 顺带核对一下绑定的用户名和本地存的是否一致。
-	// 不一致说明账号里存的是另一个 GitCode 号，提 Issue 会用错身份。
-	if b, ok := res["binding"].(map[string]any); ok {
-		if gu, _ := b["gitcode_username"].(string); gu != "" && gu != acc.GitCodeUser {
-			msg = fmt.Sprintf("华为云绑定的 GitCode 是 %s，但本账号存的是 %s，提 Issue 会用错身份", gu, acc.GitCodeUser)
-			state = "mismatch"
-		}
-	}
-
-	_ = s.store.Update(id, func(a *account.Account) {
-		a.GitCodeBindState = state
-		a.GitCodeBindMsg = msg
-		a.GitCodeBindAt = now
-	})
 	writeJSON(w, map[string]any{
-		"state":    state,
-		"msg":      msg,
-		"at":       now,
-		"username": res["username"],
-		"binding":  res["binding"],
+		"site":          site,
+		"all_done":      allDone,
+		"state":         eval.State,
+		"msg":           eval.Msg,
+		"at":            now,
+		"username":      snap.HohName,
+		"binding":       snap.HohBind,
+		"hoh_done":      snap.Hoh.Done,
+		"hoh_bound":     snap.Hoh.Bound,
+		"hoh_user":      snap.Hoh.User,
+		"hoh_err":       snap.Hoh.Err,
+		"aidev_done":    snap.Aidev.Done,
+		"aidev_bound":   snap.Aidev.Bound,
+		"aidev_user":    snap.Aidev.User,
+		"aidev_err":     snap.Aidev.Err,
+		"harmony_done":  snap.Harmony.Done,
+		"harmony_bound": snap.Harmony.Bound,
+		"harmony_user":  snap.Harmony.User,
+		"harmony_err":   snap.Harmony.Err,
 	})
 }
 

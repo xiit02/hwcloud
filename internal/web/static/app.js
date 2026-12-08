@@ -171,7 +171,7 @@
     accounts: '多账号 Chrome 持久化 Profile 隔离与 SSO 会话管理',
     pipeline: '日常、周常与月度展览馆任务进度及单步重跑调试',
     scheduler: '专为云电脑挂机设计 · 统一串行巡航，自动防重与补漏',
-    push: '飞书 · 邮箱 SMTP · 钉钉 · 企业微信 · Telegram · Bark · PushPlus 多通道独立告警配置',
+    push: '飞书 · 邮箱 SMTP · 钉钉 · 企业微信 · Telegram · Bark · PushPlus · Server酱 多通道独立告警配置',
     logs: '结构化运行终端 · 按任务阶段与通道快速筛选排查',
   };
 
@@ -344,7 +344,9 @@
         : '<span class="badge badge-red">● 离线</span>';
       const gcHtml = a.gitcode_bind_state === 'bound'
         ? '<span class="badge badge-cyan">GitCode 已绑定</span>'
-        : (a.gitcode_user ? '<span class="badge badge-amber">GitCode 待核验</span>' : '');
+        : (a.gitcode_bind_state === 'partial'
+          ? '<span class="badge badge-amber">GitCode 部分绑定</span>'
+          : (a.gitcode_user ? '<span class="badge badge-amber">GitCode 待核验</span>' : ''));
       return `
         <div class="log-acc-pill">
           <span class="log-acc-name">${esc(a.remark || a.username || a.id)}</span>
@@ -372,11 +374,14 @@
     setTextIfChanged($('keepaliveSchedulePill'), `每 ${kaMin} 分钟保活`);
     syncKeepaliveSegUI(kaMin);
 
-    // Account Selector (skip rebuild if unchanged or actively focused)
+    // Account Selector (skip rebuild if unchanged or actively focused; hide when no accounts exist)
     const accounts = ov.accounts || [];
     const sel = $('accountSelector');
+    sel.classList.toggle('hidden', accounts.length === 0);
     const prevVal = state.selectedAccount;
-    const selectorSig = accounts.map((a) => `${a.id}|${a.remark || ''}|${a.username || ''}`).join('\n');
+    const selectorSig = accounts.length
+      ? accounts.map((a) => `${a.id}|${a.remark || ''}|${a.username || ''}`).join('\n')
+      : '__empty__';
     if (state.sigs.selector !== selectorSig && document.activeElement !== sel) {
       state.sigs.selector = selectorSig;
       sel.innerHTML = accounts.length
@@ -447,7 +452,9 @@
       // KPI 4: Multi-Channel Push
       const push = ov.push || {};
       const pushBadge = $('kpiPushBadge');
-      const activeChs = Array.isArray(push.active_channels) ? push.active_channels : [];
+      const activeChs = Array.isArray(push.active_channels)
+        ? push.active_channels.map((channel) => channel === 'serverchan' ? 'Server酱' : channel)
+        : [];
       if (push.configured && push.enabled) {
         let badgeTxt = '已启用';
         if (activeChs.length === 1) {
@@ -462,6 +469,8 @@
           badgeTxt = 'Bark 已启用';
         } else if (push.kind === 'pushplus') {
           badgeTxt = 'PushPlus 已启用';
+        } else if (push.kind === 'serverchan') {
+          badgeTxt = 'Server酱 已启用';
         }
         setTextIfChanged(pushBadge, badgeTxt);
         if (pushBadge.className !== 'badge-lg badge-violet') pushBadge.className = 'badge-lg badge-violet';
@@ -616,6 +625,8 @@
       case 'push':
       case 'bark':
       case 'pushplus':
+      case 'serverchan':
+      case 'server酱':
         return { label: '推送', cls: 'tag-push' };
       case '登录':
       case 'login':
@@ -729,7 +740,8 @@
         : '<span class="badge badge-red">离线 · 需重登</span>';
       let gcSummary = '未配置';
       if (a.gitcode_user) {
-        if (a.gitcode_bind_state === 'bound') gcSummary = `${a.gitcode_user} (已绑定)`;
+        if (a.gitcode_bind_state === 'bound') gcSummary = `${a.gitcode_user} (三站已绑)`;
+        else if (a.gitcode_bind_state === 'partial') gcSummary = `${a.gitcode_user} (部分绑定)`;
         else if (a.gitcode_bind_state === 'unbound') gcSummary = `${a.gitcode_user} (未绑定)`;
         else if (a.gitcode_bind_state === 'mismatch') gcSummary = `${a.gitcode_user} (不一致)`;
         else gcSummary = a.gitcode_user;
@@ -819,6 +831,10 @@
   }
 
   async function runAccountTask(id, name) {
+    if (id === 'all' && state.overview && Array.isArray(state.overview.accounts) && state.overview.accounts.length === 0) {
+      toast('暂无华为云账号，请先在「账号与会话」添加账号并登录', 'err');
+      return;
+    }
     try {
       const res = await api(`/api/accounts/run?id=${encodeURIComponent(id)}&name=${encodeURIComponent(name)}`, {
         method: 'POST',
@@ -919,9 +935,10 @@
         timeoutMs: 30 * 60 * 1000,
       });
       if (!res.ok) throw new Error(res.error || '未完成登录');
-      toast(`✅ 登录成功：${res.username || res.id}`, 'ok');
       if (res.id) state.selectedAccount = res.id;
       closeModal();
+      toast(`✅ 登录成功：${res.username || res.id}`, 'ok');
+      state.sigs.accounts = '';
       await refreshOverview();
     } catch (e) {
       const msgEl = $('chromeLoginMsg');
@@ -982,17 +999,55 @@
     };
   }
 
-  function renderBindBanner(st, msg, uname) {
+  function renderBindBanner(st, msg, uname, detail) {
+    let banner = `<div class="inline-alert info" id="gcBindBanner">${esc(msg || '点击「刷新状态」可实时核对三处实践中心绑定')}</div>`;
     if (st === 'bound') {
-      return `<div class="inline-alert ok" id="gcBindBanner">✓ 已绑定到华为云（${esc(uname || '已关联')}），Issue / Star 会计入任务</div>`;
+      banner = `<div class="inline-alert ok" id="gcBindBanner">✓ ${esc(msg || `三处实践中心均已绑定（${uname || '已关联'}）`)}</div>`;
+    } else if (st === 'partial') {
+      banner = `<div class="inline-alert warn" id="gcBindBanner">⚠ ${esc(msg || '部分实践中心未绑定，请按下方按钮补齐 OAuth 授权')}</div>`;
+    } else if (st === 'unbound') {
+      banner = `<div class="inline-alert warn" id="gcBindBanner">⚠ ${esc(msg || 'GitCode 尚未绑定到华为云，Issue / Star 不会计入成长中心')}</div>`;
+    } else if (st === 'mismatch' || st === 'error') {
+      banner = `<div class="inline-alert error" id="gcBindBanner">❗ ${esc(msg || '绑定状态异常')}</div>`;
     }
-    if (st === 'unbound') {
-      return `<div class="inline-alert warn" id="gcBindBanner">⚠ ${esc(msg || 'GitCode 尚未绑定到华为云，Issue / Star 不会计入成长中心')}</div>`;
+    if (detail && (typeof detail.hoh_bound === 'boolean' || typeof detail.aidev_bound === 'boolean' || typeof detail.harmony_bound === 'boolean' || detail.hoh_checking || detail.aidev_checking || detail.harmony_checking)) {
+      const renderSiteRow = (label, taskName, checking, bound, user, err, busyMap) => {
+        let badge = '<span class="badge badge-amber">未绑定</span>';
+        let btnHtml = `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}">OAuth 绑定</button>`;
+        if (busyMap && busyMap[taskName]) {
+          btnHtml = `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}" disabled>授权中…</button>`;
+        }
+        if (checking) {
+          badge = '<span class="badge badge-muted">核对中…</span>';
+          if (!(busyMap && busyMap[taskName])) {
+            btnHtml = `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}" disabled>查询中…</button>`;
+          }
+        } else if (err) {
+          badge = `<span class="badge badge-red" title="${esc(err)}">查询失败</span>`;
+          if (!(busyMap && busyMap[taskName])) {
+            btnHtml = '<button type="button" class="btn btn-secondary btn-xs" data-site-retry>重试查询</button>';
+          }
+        } else if (bound) {
+          badge = `<span class="badge badge-emerald">已绑定${user ? ' · ' + esc(user) : ''}</span>`;
+          btnHtml = '<span class="bind-done-tag">已生效</span>';
+        }
+        return `
+          <div class="bind-site-row">
+            <span class="bind-site-name">${label}</span>
+            <div class="bind-site-actions">${badge}${btnHtml}</div>
+          </div>
+        `;
+      };
+      const busyMap = detail._busy || null;
+      banner += `
+        <div class="bind-status-list">
+          ${renderSiteRow('Agent 实践中心', 'bindgitcode', !!detail.hoh_checking, !!detail.hoh_bound, detail.hoh_user, detail.hoh_err, busyMap)}
+          ${renderSiteRow('AI 云原生实践中心', 'aidev-bind', !!detail.aidev_checking, !!detail.aidev_bound, detail.aidev_user, detail.aidev_err, busyMap)}
+          ${renderSiteRow('鸿蒙实践中心', 'harmony-bind', !!detail.harmony_checking, !!detail.harmony_bound, detail.harmony_user, detail.harmony_err, busyMap)}
+        </div>
+      `;
     }
-    if (st === 'mismatch' || st === 'error') {
-      return `<div class="inline-alert error" id="gcBindBanner">❗ ${esc(msg || '绑定状态异常')}</div>`;
-    }
-    return `<div class="inline-alert info" id="gcBindBanner">${esc(msg || '点击「重新查询」可实时核对华为云绑定状态')}</div>`;
+    return banner;
   }
 
   function openGitCodeModal(acc) {
@@ -1001,99 +1056,304 @@
     const vncBtn = isLinux
       ? '<a class="btn btn-secondary btn-sm" href="/vnc/" target="_blank" rel="noopener">打开远程桌面 (noVNC)</a>'
       : '';
-    openModal('GitCode 账号与绑定管理', `
-      <p class="muted-text" style="margin:0 0 12px">存一份账密，会话失效时自动重登，提 Issue / Star 就不会断</p>
-      <div id="gcBindBox">${renderBindBanner(acc.gitcode_bind_state, acc.gitcode_bind_msg, acc.gitcode_user)}</div>
-      <div class="btn-group" style="margin-bottom:14px">
-        <button type="button" id="gcCheckBindBtn" class="btn btn-secondary btn-sm">重新查询绑定状态</button>
-        <button type="button" id="gcHarmonyBindBtn" class="btn btn-ghost btn-sm">鸿蒙一键绑定</button>
+    state.gcDetailCache = state.gcDetailCache || {};
+    const liveDetail = Object.assign(
+      { hoh_checking: false, aidev_checking: false, harmony_checking: false, _busy: {} },
+      acc.gitcode_bind_detail || state.gcDetailCache[acc.id] || (acc.gitcode_user ? { hoh_checking: true, aidev_checking: true, harmony_checking: true } : {})
+    );
+    const hasRows = !!acc.gitcode_user || !!acc.gitcode_bind_detail || !!state.gcDetailCache[acc.id];
+    openModal('GitCode 账号与三站 OAuth 绑定', `
+      <p class="muted-text" style="margin:0 0 10px;font-size:12.5px">GitCode 账密验证成功后才会保存，供自动登录续期使用；未绑定的实践子站可点击右侧「OAuth 绑定」授权。</p>
+      <div id="gcBindBox">${renderBindBanner(acc.gitcode_bind_state, acc.gitcode_bind_msg, acc.gitcode_user, hasRows ? liveDetail : null)}</div>
+      <div class="inline-alert info">上方是华为云已有绑定关系，不代表本机 GitCode 登录成功；密码先验证后保存。</div>
+      <div class="btn-group" style="margin-bottom:12px">
+        <button type="button" id="gcCheckBindBtn" class="btn btn-secondary btn-sm">刷新三站绑定状态</button>
       </div>
-      <div class="field">
-        <label for="gcUserInput">GitCode 用户名</label>
-        <input id="gcUserInput" value="${esc(acc.gitcode_user || '')}" placeholder="输入 GitCode 用户名（建议非手机号）">
-      </div>
-      <div class="field">
-        <label for="gcPassInput">GitCode 密码</label>
-        <input id="gcPassInput" type="password" placeholder="${acc.gitcode_pass_saved ? '已保存密码，留空保持不变' : '输入 GitCode 密码'}">
+      <div class="form-2col">
+        <div class="field-compact">
+          <label for="gcUserInput">GitCode 用户名</label>
+          <input id="gcUserInput" value="${esc(acc.gitcode_user || '')}" placeholder="输入 GitCode 用户名">
+        </div>
+        <div class="field-compact">
+          <label for="gcPassInput">GitCode 密码</label>
+          <input id="gcPassInput" type="password" placeholder="${acc.gitcode_pass_saved ? '已保存密码，留空保持不变' : '输入 GitCode 密码'}">
+        </div>
       </div>
       <div id="gcActionMsg" class="inline-alert info hidden"></div>
       <div class="btn-group">
-        <button type="button" id="gcSaveLoginBtn" class="btn btn-primary">保存并登录</button>
+        <button type="button" id="gcSaveLoginBtn" class="btn btn-primary">验证并保存 GitCode</button>
         ${vncBtn}
         <button type="button" id="gcCloseBtn" class="btn btn-ghost">关闭</button>
       </div>
     `);
 
-    $('gcCloseBtn').onclick = closeModal;
-    $('gcCheckBindBtn').onclick = async () => {
-      const box = $('gcBindBox');
-      box.innerHTML = '<div class="inline-alert info">正在向华为云查询绑定状态…</div>';
-      try {
-        const res = await api(`/api/accounts/gitcode/bindstate?id=${encodeURIComponent(acc.id)}`);
-        const uname = (res.binding && res.binding.gitcode_username) || $('gcUserInput').value.trim() || acc.gitcode_user;
-        box.innerHTML = renderBindBanner(res.state, res.msg, uname);
-        refreshOverview();
-      } catch (e) {
-        box.innerHTML = renderBindBanner('error', e.message, '');
+    const modalCard = $('modalBody').closest('.modal-card');
+    if (modalCard) modalCard.classList.add('modal-wide');
+    $('modalCloseBtn').addEventListener('click', () => modalCard && modalCard.classList.remove('modal-wide'), { once: true });
+
+    const closeAll = () => {
+      if (modalCard) modalCard.classList.remove('modal-wide');
+      closeModal();
+    };
+    $('gcCloseBtn').onclick = closeAll;
+
+    let lastBindSuccess = null;
+    let bindRefreshBusy = false;
+    let bindRefreshVersion = 0;
+    let credentialsBusy = false;
+    const showCredentialFailure = (error) => {
+      const reason = error.message || '未能确认登录成功';
+      const message = `本次 GitCode 登录验证失败：${reason}，输入未保存；华为云三站绑定关系仍存在，但不代表 GitCode 当前可正常登录。`;
+      const msgEl = $('gcActionMsg');
+      if (msgEl) {
+        msgEl.className = 'inline-alert error';
+        msgEl.textContent = '❗ ' + message;
+      }
+      toast(message, 'err');
+      if (/密码错误|用户名或密码/.test(error.message || '') && $('gcPassInput')) {
+        $('gcPassInput').value = '';
+        $('gcPassInput').placeholder = '验证失败，密码未保存，请重新输入';
+        $('gcPassInput').classList.add('input-error');
+        $('gcPassInput').focus();
+        $('gcPassInput').oninput = () => $('gcPassInput').classList.remove('input-error');
       }
     };
-    $('gcHarmonyBindBtn').onclick = async () => {
-      $('gcHarmonyBindBtn').disabled = true;
-      toast('正在打开鸿蒙绑定流程，请在弹出的 Chrome 中按提示确认…');
+    const verifyAndSaveGitCode = async (user, password) => {
+      if (credentialsBusy) throw new Error('正在验证并保存 GitCode，请稍候');
+      credentialsBusy = true;
+      const saveBtn = $('gcSaveLoginBtn');
+      if (saveBtn) {
+        saveBtn.disabled = true;
+        saveBtn.textContent = '正在验证并保存 GitCode…';
+      }
       try {
-        const res = await api(`/api/accounts/run?id=${encodeURIComponent(acc.id)}&name=harmony-bind`, {
-          method: 'POST', timeoutMs: 300000,
+        const res = await api('/api/accounts/gitcode', {
+          method: 'POST', timeoutMs: 240000,
+          body: JSON.stringify({ id: acc.id, user, password }),
         });
-        if (res.error) throw new Error(res.error);
-        toast('鸿蒙绑定流程已完成', 'ok');
-        $('gcCheckBindBtn').click();
-      } catch (e) {
-        toast('绑定失败：' + e.message, 'err');
+        if (res.error || res.ok !== true || res.credentials_verified !== true) {
+          throw new Error(res.error || '服务端尚未确认 GitCode 登录验证成功');
+        }
+        const realUser = res.gitcode_username || user;
+        const usernameChanged = realUser !== acc.gitcode_user;
+        acc.gitcode_user = realUser;
+        acc.gitcode_pass_saved = true;
+        // Any in-flight check belongs to the previous credential snapshot.
+        ++bindRefreshVersion;
+        bindRefreshBusy = false;
+        if (usernameChanged) {
+          acc.gitcode_bind_state = '';
+          acc.gitcode_bind_msg = '';
+          acc.gitcode_bind_detail = null;
+          delete state.gcDetailCache[acc.id];
+          ['hoh', 'aidev', 'harmony'].forEach((site) => {
+            delete liveDetail[`${site}_bound`];
+            liveDetail[`${site}_user`] = '';
+            liveDetail[`${site}_err`] = '';
+            liveDetail[`${site}_checking`] = true;
+          });
+        }
+        if ($('gcUserInput')) $('gcUserInput').value = realUser;
+        if ($('gcPassInput')) {
+          $('gcPassInput').value = '';
+          $('gcPassInput').placeholder = '密码已验证并保存，留空保持不变';
+          $('gcPassInput').classList.remove('input-error');
+        }
+        return { ...res, gitcode_username: realUser };
       } finally {
-        if ($('gcHarmonyBindBtn')) $('gcHarmonyBindBtn').disabled = false;
+        credentialsBusy = false;
+        if ($('gcSaveLoginBtn')) {
+          $('gcSaveLoginBtn').disabled = false;
+          $('gcSaveLoginBtn').textContent = '验证并保存 GitCode';
+        }
       }
     };
+    const bindSiteEvents = () => {
+      document.querySelectorAll('#gcBindBox [data-site-retry]').forEach((btn) => {
+        btn.disabled = bindRefreshBusy;
+        btn.onclick = () => refreshBindState();
+      });
+      document.querySelectorAll('#gcBindBox [data-site-bind]').forEach((btn) => {
+        btn.onclick = async () => {
+          if (credentialsBusy) return toast('正在验证并保存 GitCode，请稍候', 'err');
+          const taskName = btn.dataset.siteBind;
+          lastBindSuccess = null;
+          const user = $('gcUserInput').value.trim();
+          const password = $('gcPassInput').value;
+          let verifyingCredentials = user !== (acc.gitcode_user || '') || password !== '' || !acc.gitcode_pass_saved;
+          liveDetail._busy[taskName] = true;
+          btn.disabled = true;
+          btn.textContent = '授权中…';
+          const msgEl = $('gcActionMsg');
+          msgEl.className = 'inline-alert info';
+          msgEl.textContent = isLinux
+            ? '正在执行 GitCode OAuth 授权绑定（如长时间未完成，可点下方「打开远程桌面 noVNC」查看确认）…'
+            : '正在通过浏览器完成 GitCode OAuth 授权绑定，请稍候…';
+          msgEl.classList.remove('hidden');
+          try {
+            if (verifyingCredentials) {
+              msgEl.textContent = '正在验证并保存 GitCode，验证成功后继续 OAuth 授权…';
+              await verifyAndSaveGitCode(user, password);
+              verifyingCredentials = false;
+              msgEl.textContent = 'GitCode 已验证并保存，正在继续 OAuth 授权…';
+            }
+            const res = await api(`/api/accounts/run?id=${encodeURIComponent(acc.id)}&name=${encodeURIComponent(taskName)}`, {
+              method: 'POST', timeoutMs: 300000,
+            });
+            if (res.error || res.ok === false) throw new Error(res.error || res.msg || 'OAuth 绑定未完成');
+            delete liveDetail._busy[taskName];
+            msgEl.className = 'inline-alert ok';
+            const siteKey = { bindgitcode: 'hoh', 'aidev-bind': 'aidev', 'harmony-bind': 'harmony' }[taskName];
+            lastBindSuccess = { siteKey, msg: res.msg || 'OAuth 绑定成功' };
+            msgEl.textContent = `✅ ${lastBindSuccess.msg}`;
+            toast(lastBindSuccess.msg, 'ok');
+            await refreshBindState();
+          } catch (e) {
+            delete liveDetail._busy[taskName];
+            btn.disabled = false;
+            btn.textContent = 'OAuth 绑定';
+            if (verifyingCredentials) {
+              showCredentialFailure(e);
+            } else {
+              msgEl.className = 'inline-alert error';
+              msgEl.textContent = '❗ ' + e.message;
+              toast('绑定失败：' + e.message, 'err');
+            }
+          }
+        };
+      });
+    };
+    bindSiteEvents();
+
+    const refreshBindState = async () => {
+      const box = $('gcBindBox');
+      const btn = $('gcCheckBindBtn');
+      if (!box || bindRefreshBusy || credentialsBusy) return;
+      bindRefreshBusy = true;
+      const requestVersion = ++bindRefreshVersion;
+      const origBtnText = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '并发核对中…';
+      }
+      // Binding queries use saved credentials, never an unverified username typed in the form.
+      const userNow = acc.gitcode_user || '';
+      if (!userNow) {
+        try {
+          const res = await api(`/api/accounts/gitcode/bindstate?id=${encodeURIComponent(acc.id)}`, { timeoutMs: 80000 });
+          if (requestVersion === bindRefreshVersion && $('gcBindBox')) box.innerHTML = renderBindBanner(res.state, res.msg, '', null);
+        } finally {
+          if (requestVersion === bindRefreshVersion) bindRefreshBusy = false;
+          if (requestVersion === bindRefreshVersion && $('gcCheckBindBtn')) {
+            $('gcCheckBindBtn').disabled = false;
+            $('gcCheckBindBtn').textContent = origBtnText || '刷新三站绑定状态';
+          }
+        }
+        return;
+      }
+
+      const round = String((state.gcBindRound = (state.gcBindRound || 0) + 1));
+      liveDetail.hoh_checking = true;
+      liveDetail.aidev_checking = true;
+      liveDetail.harmony_checking = true;
+      box.innerHTML = renderBindBanner('info', '正在并发核对三站绑定状态…', userNow, liveDetail);
+      bindSiteEvents();
+
+      let lastMerged = null;
+      const sites = ['hoh', 'aidev', 'harmony'];
+      await Promise.allSettled(sites.map(async (siteKey) => {
+        try {
+          const res = await api(`/api/accounts/gitcode/bindstate?id=${encodeURIComponent(acc.id)}&site=${siteKey}&round=${encodeURIComponent(round)}`, { timeoutMs: 80000 });
+          if (res.error) throw new Error(res.error);
+          if (requestVersion !== bindRefreshVersion || !$('gcBindBox')) return;
+          liveDetail[`${siteKey}_checking`] = false;
+          liveDetail[`${siteKey}_bound`] = !!res[`${siteKey}_bound`];
+          liveDetail[`${siteKey}_user`] = res[`${siteKey}_user`] || '';
+          liveDetail[`${siteKey}_err`] = res[`${siteKey}_err`] || '';
+          lastMerged = res;
+          const uname = res.hoh_user || res.aidev_user || res.harmony_user || userNow;
+          const anyPending = liveDetail.hoh_checking || liveDetail.aidev_checking || liveDetail.harmony_checking;
+          const topState = anyPending ? 'info' : (res.state || 'info');
+          const completed = sites.filter((key) => !liveDetail[`${key}_checking`]).length;
+          const topMsg = anyPending ? `正在核对三站绑定状态（已完成 ${completed}/3），其余站点核对中…` : res.msg;
+          state.gcDetailCache[acc.id] = {
+            hoh_bound: liveDetail.hoh_bound, hoh_user: liveDetail.hoh_user, hoh_err: liveDetail.hoh_err,
+            aidev_bound: liveDetail.aidev_bound, aidev_user: liveDetail.aidev_user, aidev_err: liveDetail.aidev_err,
+            harmony_bound: liveDetail.harmony_bound, harmony_user: liveDetail.harmony_user, harmony_err: liveDetail.harmony_err,
+          };
+          box.innerHTML = renderBindBanner(topState, topMsg, uname, liveDetail);
+          bindSiteEvents();
+        } catch (e) {
+          if (requestVersion !== bindRefreshVersion || !$('gcBindBox')) return;
+          liveDetail[`${siteKey}_checking`] = false;
+          liveDetail[`${siteKey}_err`] = e.message || '请求超时或异常';
+          const anyPending = sites.some((key) => liveDetail[`${key}_checking`]);
+          box.innerHTML = renderBindBanner(anyPending ? 'info' : 'partial', '部分站点核对异常，请查看各行详情', userNow, liveDetail);
+          bindSiteEvents();
+        }
+      }));
+
+      if (requestVersion !== bindRefreshVersion) return;
+      if ($('gcBindBox') && lastMerged && lastMerged.all_done) {
+        const uname = lastMerged.hoh_user || lastMerged.aidev_user || lastMerged.harmony_user || userNow;
+        box.innerHTML = renderBindBanner(lastMerged.state, lastMerged.msg, uname, liveDetail);
+        bindSiteEvents();
+      }
+      if (lastBindSuccess && $('gcActionMsg')) {
+        const failedSites = sites.filter((key) => liveDetail[`${key}_err`]);
+        const msgEl = $('gcActionMsg');
+        if (failedSites.length) {
+          msgEl.className = 'inline-alert warn';
+          msgEl.textContent = `⚠ 刚才操作结果：${lastBindSuccess.msg}；随后${failedSites.includes(lastBindSuccess.siteKey) ? '该站点' : '其他站点'}状态刷新失败，本次无法重新确认，并不表示刚才绑定失败或已解绑。请重试查询。`;
+        } else if (!liveDetail[`${lastBindSuccess.siteKey}_bound`]) {
+          msgEl.className = 'inline-alert warn';
+          msgEl.textContent = `⚠ 刚才操作结果：${lastBindSuccess.msg}；随后查询尚未确认该站点绑定生效，请稍后重试查询。`;
+        } else {
+          msgEl.className = 'inline-alert ok';
+          msgEl.textContent = `✅ ${lastBindSuccess.msg}（本次刷新已确认）`;
+        }
+      }
+      bindRefreshBusy = false;
+      bindSiteEvents();
+      state.sigs.accounts = '';
+      refreshOverview();
+      if ($('gcCheckBindBtn')) {
+        $('gcCheckBindBtn').disabled = false;
+        $('gcCheckBindBtn').textContent = origBtnText || '刷新三站绑定状态';
+      }
+    };
+
+    $('gcCheckBindBtn').onclick = refreshBindState;
+    if (acc.gitcode_user) {
+      refreshBindState();
+    }
+
     $('gcSaveLoginBtn').onclick = async () => {
+      if (credentialsBusy) return;
       const user = $('gcUserInput').value.trim();
       const password = $('gcPassInput').value;
       const msgEl = $('gcActionMsg');
+      lastBindSuccess = null;
       msgEl.className = 'inline-alert info';
       msgEl.textContent = isLinux
-        ? '正在验证并登录 GitCode（若触发滑块，请点下方「打开远程桌面 (noVNC)」查看并完成）…'
-        : '正在验证并登录 GitCode（若触发滑块请在弹出的 Chrome 中完成）…';
+        ? '正在验证并保存 GitCode（若触发滑块，请点下方「打开远程桌面 (noVNC)」查看并完成；验证成功前不会保存输入）…'
+        : '正在验证并保存 GitCode（若触发滑块请在弹出的 Chrome 中完成；验证成功前不会保存输入）…';
       msgEl.classList.remove('hidden');
-      $('gcSaveLoginBtn').disabled = true;
+      let verified = false;
       try {
-        const saveRes = await api('/api/accounts/gitcode', {
-          method: 'POST',
-          body: JSON.stringify({ id: acc.id, user, password }),
-        });
-        if (saveRes.error) throw new Error(saveRes.error);
-
-        const loginRes = await api(`/api/accounts/run?id=${encodeURIComponent(acc.id)}&name=gitcode`, {
-          method: 'POST', timeoutMs: 240000,
-        });
-        if (loginRes.error) throw new Error(loginRes.error);
-
-        if (loginRes.gitcode_username) $('gcUserInput').value = loginRes.gitcode_username;
+        const res = await verifyAndSaveGitCode(user, password);
+        verified = true;
         msgEl.className = 'inline-alert ok';
-        msgEl.textContent = `✅ GitCode 登录成功：${loginRes.gitcode_username || user}`;
-        toast('GitCode 账号已保存并登录成功', 'ok');
-        $('gcCheckBindBtn').click();
-        await refreshOverview();
+        msgEl.textContent = `✅ GitCode 已验证并保存：${res.gitcode_username}（上方三站绑定关系将另行核对）`;
+        toast('GitCode 已验证并保存', 'ok');
+        await refreshBindState();
       } catch (e) {
-        msgEl.className = 'inline-alert error';
-        msgEl.textContent = '❗ ' + e.message;
-        toast(e.message, 'err');
-        if (/密码错误|用户名或密码/.test(e.message) && $('gcPassInput')) {
-          $('gcPassInput').value = '';
-          $('gcPassInput').placeholder = '密码错误，请重新输入 GitCode 密码';
-          $('gcPassInput').classList.add('input-error');
-          $('gcPassInput').focus();
-          $('gcPassInput').oninput = () => $('gcPassInput').classList.remove('input-error');
+        if (!verified) {
+          showCredentialFailure(e);
+        } else {
+          msgEl.className = 'inline-alert warn';
+          msgEl.textContent = 'GitCode 已验证并保存，但三站绑定状态刷新失败，请稍后重试查询。';
         }
-      } finally {
-        if ($('gcSaveLoginBtn')) $('gcSaveLoginBtn').disabled = false;
       }
     };
   }
@@ -1280,7 +1540,7 @@
   });
 
   // ===== Push Config (Scheme A: Multi-Channel Split View) =====
-  const PUSH_CHANNELS = ['feishu', 'email', 'dingtalk', 'wecom', 'telegram', 'bark', 'pushplus'];
+  const PUSH_CHANNELS = ['feishu', 'email', 'dingtalk', 'wecom', 'telegram', 'bark', 'pushplus', 'serverchan'];
   const EMAIL_PRESETS = {
     qq: { host: 'smtp.qq.com', port: 465, ssl_mode: 'ssl' },
     '163': { host: 'smtp.163.com', port: 465, ssl_mode: 'ssl' },
@@ -1394,13 +1654,16 @@
       const tg = res.telegram || {};
       const bark = res.bark || {};
       const pp = res.pushplus || {};
+      const serverchan = res.serverchan || {};
       const ev = res.events || {};
 
       // Summary badge in left list header
       const activeCount = Number(res.active_count || 0);
       const sumBadge = $('pushActiveSummaryBadge');
       if (sumBadge) {
-        sumBadge.textContent = activeCount > 0 ? `已启用 ${activeCount} 个` : '未启用';
+        sumBadge.textContent = activeCount > 0
+          ? `已启用 ${activeCount} / ${PUSH_CHANNELS.length} 个`
+          : `未启用 · 共 ${PUSH_CHANNELS.length} 个`;
         sumBadge.className = 'badge ' + (activeCount > 0 ? 'badge-emerald' : 'badge-muted');
       }
 
@@ -1475,6 +1738,15 @@
         : '当前 Token：尚未配置';
       setChannelStatusBadges('pushplus', 'ppStatusBadge', !!pp.has_token, !!pp.enabled);
 
+      // ServerChan Turbo
+      $('serverchanEnabledCheck').checked = !!serverchan.enabled;
+      $('serverchanChannelInput').value = serverchan.channel || '';
+      $('serverchanNoipCheck').checked = !!serverchan.noip;
+      $('serverchanSendkeyHint').textContent = serverchan.has_sendkey
+        ? `当前 SendKey：${serverchan.sendkey_masked || '已保存'}（留空保存保留原密钥）`
+        : '当前 SendKey：尚未配置（留空保存保留原密钥）。';
+      setChannelStatusBadges('serverchan', 'serverchanStatusBadge', !!serverchan.configured, !!serverchan.enabled);
+
       // Global events
       $('pushEventDoneCheck').checked = !!ev.task_done;
       $('pushEventFailCheck').checked = !!ev.task_fail;
@@ -1491,6 +1763,7 @@
           ['telegram', tg.configured && tg.enabled],
           ['bark', bark.has_key && bark.enabled],
           ['pushplus', pp.has_token && pp.enabled],
+          ['serverchan', serverchan.configured && serverchan.enabled],
         ];
         const firstOn = channelStates.find((x) => x[1]);
         selectPushChannel(firstOn ? firstOn[0] : 'feishu');
@@ -1655,6 +1928,28 @@
     await refreshOverview();
   });
 
+  $('serverchanForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/pushplus/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'serverchan',
+        serverchan: {
+          enabled: $('serverchanEnabledCheck').checked,
+          sendkey: $('serverchanSendkeyInput').value.trim(),
+          channel: $('serverchanChannelInput').value.trim(),
+          noip: $('serverchanNoipCheck').checked,
+        },
+        events: readPushEventsPayload(),
+      }),
+    });
+    if (res.error) return toast(res.error, 'err');
+    $('serverchanSendkeyInput').value = '';
+    toast('Server酱 配置已保存', 'ok');
+    await loadPushConfig();
+    await refreshOverview();
+  });
+
   $('btnSavePushEvents').addEventListener('click', async () => {
     const res = await api('/api/pushplus/save', {
       method: 'POST',
@@ -1675,6 +1970,7 @@
   $('btnTestTelegram').addEventListener('click', () => runPushTest('btnTestTelegram', 'telegram', 'Telegram 测试推送已发送'));
   $('btnTestBark').addEventListener('click', () => runPushTest('btnTestBark', 'bark', 'Bark 测试已发送'));
   $('btnTestPushPlus').addEventListener('click', () => runPushTest('btnTestPushPlus', 'pushplus', 'PushPlus 测试已发送'));
+  $('btnTestServerchan').addEventListener('click', () => runPushTest('btnTestServerchan', 'serverchan', 'Server酱 测试推送已发送'));
 
   async function clearPushChannel(channel, flagKey, label) {
     if (!confirm(`确认清空已保存的 ${label} 配置？`)) return;
@@ -1694,6 +1990,7 @@
   $('btnClearTelegram').addEventListener('click', () => clearPushChannel('telegram', 'clear_telegram', 'Telegram'));
   $('btnClearBark').addEventListener('click', () => clearPushChannel('bark', 'clear_bark', 'Bark'));
   $('btnClearPushPlus').addEventListener('click', () => clearPushChannel('pushplus', 'clear_pushplus', 'PushPlus'));
+  $('btnClearServerchan').addEventListener('click', () => clearPushChannel('serverchan', 'clear_serverchan', 'Server酱'));
 
   // ===== Logs View =====
   let lastFilteredLogs = [];
@@ -1711,7 +2008,7 @@
         const txt = ((e.tag || '') + ' ' + tagInfo.label + ' ' + (e.message || '')).toLowerCase();
         if (state.logFilter === 'keepalive' && !txt.includes('keepalive') && !txt.includes('保活') && !txt.includes('sso') && !txt.includes('自动登录') && !txt.includes('重登') && !txt.includes('巡检')) return false;
         if (state.logFilter === 'daily' && !txt.includes('daily') && !txt.includes('weekly') && !txt.includes('monthly') && !txt.includes('aidev') && !txt.includes('star') && !txt.includes('step') && !txt.includes('单步') && !txt.includes('定时') && !txt.includes('任务') && !txt.includes('日常') && !txt.includes('周常') && !txt.includes('月度') && !txt.includes('展览馆') && !txt.includes('鸿蒙') && !txt.includes('签到') && !txt.includes('补齐')) return false;
-        if (state.logFilter === 'push' && !txt.includes('推送') && !txt.includes('bark') && !txt.includes('pushplus') && !txt.includes('飞书') && !txt.includes('邮箱') && !txt.includes('smtp') && !txt.includes('钉钉') && !txt.includes('企业微信') && !txt.includes('telegram')) return false;
+        if (state.logFilter === 'push' && !txt.includes('推送') && !txt.includes('bark') && !txt.includes('pushplus') && !txt.includes('飞书') && !txt.includes('邮箱') && !txt.includes('smtp') && !txt.includes('钉钉') && !txt.includes('企业微信') && !txt.includes('telegram') && !txt.includes('serverchan') && !txt.includes('server酱')) return false;
         if (state.logFilter === 'error' && e.level !== 'error' && e.level !== 'warn') return false;
         if (state.logSearch && !txt.includes(state.logSearch.toLowerCase())) return false;
         return true;

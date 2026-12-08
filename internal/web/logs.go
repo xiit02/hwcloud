@@ -26,9 +26,10 @@ type LogEntry struct {
 const maxLogRing = 800
 
 var (
-	logMu   sync.RWMutex
-	logRing []LogEntry
-	logSeq  int64
+	logMu        sync.RWMutex
+	svcLogFileMu sync.Mutex
+	logRing      []LogEntry
+	logSeq       int64
 
 	logTagRe  = regexp.MustCompile(`^\[([^\]]+)\]\s*(.*)$`)
 	rawTsRe   = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]\s*(.*)$`)
@@ -163,6 +164,9 @@ func svcLog(format string, args ...any) {
 
 	appendStructuredLog(ts, msg)
 	fmt.Fprint(os.Stderr, line)
+
+	svcLogFileMu.Lock()
+	defer svcLogFileMu.Unlock()
 
 	dir := filepath.Join(config.Root(), "logs")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

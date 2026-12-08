@@ -1000,18 +1000,43 @@ html, body {
   display: grid; place-items: center; z-index: 100; padding: 20px;
 }
 .modal-card {
-  width: 100%; max-width: 500px; max-height: 88vh; overflow-y: auto; background: var(--surface); border: 1px solid var(--border);
-  border-radius: 14px; padding: 20px 22px; box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
+  width: 100%; max-width: 500px; max-height: 90vh; overflow-y: auto; overflow-x: hidden; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 14px; padding: 18px 20px; box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
 }
-.modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+.modal-card.modal-wide { max-width: 560px; }
+.modal-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .modal-header h3 { margin: 0; font-size: 16px; color: #f8fafc; }
 .icon-close { background: none; border: none; color: var(--text-muted); font-size: 22px; cursor: pointer; line-height: 1; }
 .icon-close:hover { color: var(--text); }
-.inline-alert { padding: 9px 11px; border-radius: 8px; font-size: 12.5px; margin-bottom: 12px; }
+.inline-alert {
+  padding: 8px 11px; border-radius: 8px; font-size: 12.5px; margin-bottom: 10px;
+  line-height: 1.5; word-break: break-word; overflow-wrap: anywhere;
+}
 .inline-alert.ok { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.30); }
 .inline-alert.warn { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.30); }
 .inline-alert.error { background: rgba(248, 113, 113, 0.14); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.30); }
 .inline-alert.info { background: rgba(34, 211, 238, 0.12); color: #bae6fd; border: 1px solid rgba(34, 211, 238, 0.30); }
+.bind-status-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: -2px 0 10px;
+}
+.bind-site-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-soft);
+  font-size: 12.5px;
+}
+.bind-site-name { color: var(--text); font-weight: 500; }
+.bind-site-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.bind-done-tag { font-size: 11.5px; color: var(--emerald); }
+.btn-xs { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; }
 
 .toast-stack { position: fixed; bottom: 20px; right: 20px; display: flex; flex-direction: column; gap: 8px; z-index: 200; }
 .toast {

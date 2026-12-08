@@ -4,13 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
-	"github.com/playwright-community/playwright-go"
-
-	"cloudgrow/internal/browser"
 	"cloudgrow/internal/huawei"
 )
 
@@ -39,6 +35,51 @@ type HarmonyBindResult struct {
 	Status  string `json:"status"`
 	Err     string `json:"error,omitempty"`
 	GitName string `json:"git_name,omitempty"`
+}
+
+// HarmonyBindStatus 查询鸿蒙开发实践中心（harmonybp）的 GitCode 绑定状态。
+func HarmonyBindStatus(sess *huawei.Session) (bool, string, error) {
+	return HarmonyBindStatusTimeout(sess, 0)
+}
+
+// HarmonyBindStatusTimeout 使用自定义超时查询鸿蒙开发实践中心 GitCode 绑定状态。
+func HarmonyBindStatusTimeout(sess *huawei.Session, timeout time.Duration) (bool, string, error) {
+	c, err := newHarmonyClient(sess)
+	if err != nil {
+		return false, "", err
+	}
+	if timeout > 0 {
+		c.http.Timeout = timeout
+	}
+	st, raw, err := c.call("/api/growth/bindings", http.MethodGet, nil)
+	if err != nil {
+		return false, "", fmt.Errorf("查询鸿蒙绑定状态失败: %w", err)
+	}
+	if st != http.StatusOK {
+		return false, "", fmt.Errorf("鸿蒙绑定接口返回 HTTP %d: %s", st, harmonyClip(string(raw)))
+	}
+	var b struct {
+		Bindings []map[string]any `json:"bindings"`
+	}
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return false, "", fmt.Errorf("解析鸿蒙绑定响应失败: %w", err)
+	}
+	if len(b.Bindings) == 0 {
+		return false, "", nil
+	}
+	gitName := ""
+	for _, item := range b.Bindings {
+		for _, k := range []string{"git_name", "gitcode_username", "username", "login", "account", "name"} {
+			if v, ok := item[k].(string); ok && strings.TrimSpace(v) != "" {
+				gitName = strings.TrimSpace(v)
+				break
+			}
+		}
+		if gitName != "" {
+			break
+		}
+	}
+	return true, gitName, nil
 }
 
 // HarmonyBindGitCode 完成 GitCode → 鸿蒙实践中心的 OAuth 绑定。
@@ -88,140 +129,24 @@ func HarmonyBindGitCode(sess *huawei.Session, stateDir string, headless bool) (m
 		return nil, fmt.Errorf("服务端没给 authorize_url（configured=%v）", urlResp.Configured)
 	}
 
-	// 2. 浏览器授权
-	gcState := gitcodeStateFileIn(stateDir)
-	if _, err := os.Stat(gcState); err != nil {
-		return nil, fmt.Errorf("未找到 GitCode 会话 %s，请先运行 GitCode 登录", gcState)
-	}
-
-	pw, err := playwright.Run()
+	// 2. 浏览器授权（复用公共 GitCode OAuth 引擎）
+	oauthRes, err := runGitCodeOAuthAuthorize(stateDir, urlResp.AuthorizeURL, headless)
 	if err != nil {
 		return nil, err
 	}
-	defer pw.Stop()
-
-	// GitCode 对无头浏览器有行为判定，必须 headed
-	br, ctx, err := browser.NewStorageContext(pw, gcState, headless)
-	if err != nil {
-		return nil, err
-	}
-	defer br.Close()
-	defer ctx.Close()
-
-	page, err := ctx.NewPage()
-	if err != nil {
-		return nil, err
-	}
-
-	// 拦截 callback：GitCode 授权后会 302 到
-	// https://harmonybp.developer.huaweicloud.com/oauth/gitcode/callback?code=..&state=..
-	var gotCode, gotState string
-	page.On("request", func(r playwright.Request) {
-		u := r.URL()
-		if !strings.Contains(u, "/oauth/gitcode/callback") {
-			return
-		}
-		if i := strings.Index(u, "code="); i >= 0 {
-			v := u[i+5:]
-			if j := strings.IndexAny(v, "&"); j >= 0 {
-				v = v[:j]
-			}
-			gotCode = v
-		}
-		if i := strings.Index(u, "state="); i >= 0 {
-			v := u[i+6:]
-			if j := strings.IndexAny(v, "&"); j >= 0 {
-				v = v[:j]
-			}
-			gotState = v
-		}
-	})
-
-	if _, err := page.Goto(urlResp.AuthorizeURL, playwright.PageGotoOptions{
-		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-		Timeout:   playwright.Float(60000),
-	}); err != nil {
-		return nil, fmt.Errorf("打开授权页失败: %v", err)
-	}
-	page.WaitForTimeout(6000)
-
-	// 3. 点授权。GitCode 的授权页按钮文案实测是「授权」/「同意授权」/「Authorize」。
-	//
-	// 用 button:has-text 而不是 GetByRole：playwright-go v0.6100 的
-	// GetByRole 在 Name 传 *string 时会 panic（escapeForAttributeSelector
-	// 里做 interface{} → string 断言，收到的是 *string）。这个版本有 bug，
-	// 选择器写法更稳。
-	clicked := false
-	for _, label := range []string{"同意授权", "确认授权", "授权", "Authorize", "允许"} {
-		for _, sel := range []string{
-			`button:has-text("%s")`,
-			`.btn:has-text("%s")`,
-			`a:has-text("%s")`,
-		} {
-			loc := page.Locator(fmt.Sprintf(sel, label))
-			if n, _ := loc.Count(); n == 0 {
-				continue
-			}
-			if vis, _ := loc.First().IsVisible(); !vis {
-				continue
-			}
-			if err := loc.First().Click(playwright.LocatorClickOptions{
-				Timeout: playwright.Float(8000),
-			}); err == nil {
-				clicked = true
-				fmt.Printf("[*] 点击授权：%s（%s）\n", label, sel)
-				break
-			}
-		}
-		if clicked {
-			break
-		}
-	}
-
-	// 等 callback（最多 30 秒）
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) && gotCode == "" {
-		page.WaitForTimeout(1000)
-		// 页面本身也可能已经跳到 callback
-		if strings.Contains(page.URL(), "/oauth/gitcode/callback") {
-			u := page.URL()
-			if i := strings.Index(u, "code="); i >= 0 {
-				v := u[i+5:]
-				if j := strings.IndexAny(v, "&"); j >= 0 {
-					v = v[:j]
-				}
-				gotCode = v
-			}
-			if i := strings.Index(u, "state="); i >= 0 {
-				v := u[i+6:]
-				if j := strings.IndexAny(v, "&"); j >= 0 {
-					v = v[:j]
-				}
-				gotState = v
-			}
-		}
-	}
-
-	if gotCode == "" {
-		body, _ := page.Locator("body").InnerText()
+	if oauthRes.Code == "" {
 		return map[string]any{
 			"ok":      false,
-			"clicked": clicked,
-			"url":     page.URL(),
-			"page":    harmonyClip(body),
+			"clicked": oauthRes.Clicked,
+			"url":     oauthRes.FinalURL,
+			"page":    oauthRes.PageSnippet,
 			"msg":     "没拿到 OAuth code：授权按钮可能没点到，或 GitCode 会话已失效",
 		}, nil
 	}
-	if gotState == "" {
-		gotState = strings.TrimPrefix(urlResp.AuthorizeURL[strings.Index(urlResp.AuthorizeURL, "state=")+6:], "")
-		if i := strings.Index(gotState, "&"); i >= 0 {
-			gotState = gotState[:i]
-		}
-	}
 
-	// 4. 提交绑定
+	// 3. 提交绑定
 	st, raw, err = c.call("/api/growth/bindings/gitcode", http.MethodPost,
-		map[string]any{"code": gotCode, "state": gotState})
+		map[string]any{"code": oauthRes.Code, "state": oauthRes.State})
 	if err != nil {
 		return nil, err
 	}
@@ -230,13 +155,13 @@ func HarmonyBindGitCode(sess *huawei.Session, stateDir string, headless bool) (m
 			"ok":     false,
 			"status": fmt.Sprintf("HTTP %d", st),
 			"detail": harmonyClip(string(raw)),
-			"code":   gotCode,
+			"code":   oauthRes.Code,
 		}, nil
 	}
 
 	var bindResp map[string]any
 	_ = json.Unmarshal(raw, &bindResp)
-	out := map[string]any{"ok": true, "code": gotCode, "bind": bindResp}
+	out := map[string]any{"ok": true, "code": oauthRes.Code, "bind": bindResp}
 
 	// 顺手复查一次 Star 任务状态
 	if st2, raw2, err2 := c.call("/api/growth/tasks/gitcode-star", http.MethodGet, nil); err2 == nil && st2 == http.StatusOK {

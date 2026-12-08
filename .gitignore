@@ -6,6 +6,11 @@ data/*.local*
 _probe/
 _cdp_profiles/
 
+# Generated release body (source lives in CHANGELOG.md)
+release-notes.md
+__pycache__/
+*.pyc
+
 # Build & packaging outputs
 dist/
 bin/
@@ -18,6 +23,12 @@ cloudgrow-data/
 *.log
 *.db
 *.bak
+
+# Local investigation artifacts and credentials backups
+.repair-review/
+.permission-recovery/
+docker-test-data/
+docker-test-data.backup-*/
 
 # Temporary toolchains & IDE
 _gosdk/

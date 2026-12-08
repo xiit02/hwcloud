@@ -17,3 +17,10 @@ _gopath/
 *.log
 *.bak
 third_party/playwright-driver/
+release-notes.md
+__pycache__/
+*.pyc
+.repair-review/
+.permission-recovery/
+docker-test-data/
+docker-test-data.backup-*/

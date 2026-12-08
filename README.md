@@ -1,4 +1,4 @@
-# CloudGrow · 华为云开发者成长中心助手 v3.2
+# CloudGrow · 华为云开发者成长中心助手
 
 [![CI](https://github.com/xiit02/hwcloud/actions/workflows/ci.yml/badge.svg)](https://github.com/xiit02/hwcloud/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/xiit02/hwcloud?label=Release)](https://github.com/xiit02/hwcloud/releases/latest)
@@ -6,49 +6,39 @@
 [![License](https://img.shields.io/github/license/xiit02/hwcloud)](LICENSE)
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1f2937)](https://linux.do)
 
-> 面向 **Windows 桌面 / 云电脑** 与 **Linux Docker / NAS** 的华为云开发者成长中心 24 小时自动化与长效会话保活控制台。
+> 面向 **Windows 桌面 / 云电脑** 与 **Linux Docker / NAS** 的华为云开发者成长中心任务自动化、会话保活与通知控制台。
 
-基于 **Go 单文件静态后端（`CGO_ENABLED=0`） + 内嵌暗色 Web 控制台 + 纯 Go Win32 无黑框托盘**，支持多账号数据隔离、统一周期巡航、无头自动重登与多通道消息推送告警（飞书 / 邮箱 SMTP / 钉钉 / 企业微信 / Telegram / Bark / PushPlus）。
+Go 编写，内嵌 Web 控制台，支持 Windows 托盘运行与 Linux Docker 部署。
 
 ---
 
 ## 核心特性
 
-- **开箱即用的双层长效保活（无需修改华为云 IAM 默认超时）**
-  - 轻量纯协议 CAS 触活（`/authui/login?service=...`）+ 定期无头 Chrome 控制台真续期，精准捕获并合并 `Set-Cookie`（保留 `Domain` / `Path` / `Expires` / `HttpOnly` / `Secure` / `SameSite`）。
-  - 单次检测异常时 20 秒后自动复检一次，有效过滤偶发抖动与半夜假告警。
-- **已信任设备无头自动重登**
-  - 复用持久化 Chrome Profile（不覆盖设备信任 Cookie），拟人化输入账密，自动识别密码错误、滑块与二次验证；仅在触发强人机校验/短信验证时推送手机提醒。
-- **每日 / 每周 / 每月统一巡航调度**
-  - 内置串行调度器，无需外部 crontab 或 Windows 计划任务；支持每日主巡航 + 兜底补漏时间点、周/月独立补齐开关、全跳过静默免打扰。
-- **覆盖完整成长中心任务链路**
-  - **每日（5 项全自动）**：每日签到、体验 AI DevSpace、鸿蒙浏览案例、鸿蒙代码仓 Star、AI 云原生实践案例（无需安装本地码道 IDE，内置 504 自动重试）。
-  - **每周（4 项全自动）**：Agent 实践仓 Star、Agent 实践仓提 Issue（内置默认模板）、鸿蒙云端实践（自动走新版免费「体验版」不耗核时）、AI 云原生提 Issue。
-  - **每月（1 项全自动）**：开发者作品展览馆 AI 创作发布。
-  - **GitCode 绑定管理**：一键查询/绑定华为云关联状态，输入错误密码 1~2 秒即时反馈并自动提示重输。
-- **多通道独立消息推送（免实名 / 全平台覆盖）**
-  - 原生纯标准库内置 **飞书机器人**（支持加签与红/绿彩色交互卡片）、**邮箱 SMTP**（内置 QQ / 163 / Gmail / Outlook 预设，支持 465 SSL 与 587 STARTTLS）、**钉钉机器人**（支持加签）、**企业微信机器人**、**Telegram Bot**（支持反代 API）、**Bark（iOS 强提醒）**、**PushPlus（微信）**，7 个通道互不影响、可任意组合启用与独立测试。
-- **双平台原生支持**
-  - **Windows**：无黑框系统托盘常驻（内存约 5~15 MB），右键快捷菜单 + 一键开机自启。
-  - **Linux / Docker**：多架构容器镜像（`amd64` / `arm64`），内置 Chromium + 匹配版 `playwright-driver` + 经鉴权保护的 `/vnc/` 网页远程桌面，浏览器里直接扫码登录华为云。
+- **多账号管理**：独立会话与浏览器 Profile，支持会话保活和自动重登。
+- **定时巡航**：每日主巡航、兜底补漏、周/月任务补齐与全跳过静默模式，无需另配系统定时任务。
+- **GitCode 管理**：先验证账密再保存，独立核对 Agent、AI 云原生、鸿蒙三站 OAuth 绑定。
+- **八种通知通道**：飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus、Server酱，支持独立启停和试发。
+- **跨平台部署**：Windows 托盘与开机自启；Linux Docker 内置 Chromium 和受登录保护的 noVNC。
 
 ---
 
 ## 任务覆盖清单
 
+> 以下是默认支持清单；以华为云实际任务清单为准。自动化需账号会话有效、必要绑定已完成且没有待人工安全验证，积分可能延迟同步。
+
 | 周期 | 任务项 | 自动化支持 | 说明 |
 | :--- | :--- | :---: | :--- |
-| 每日 | 每日签到 (+10) | ✅ 全自动 | 纯 API |
-| 每日 | 体验 AI DevSpace (+30) | ✅ 全自动 | 浏览器自动完成 |
-| 每日 | 每日浏览一个鸿蒙案例 (+10) | ✅ 全自动 | 协议/浏览器自动完成 |
-| 每日 | Star 一个鸿蒙案例代码仓 (+30) | ✅ 全自动 | 需绑定 GitCode |
-| 每日 | 体验 AI 云原生实践案例 (+30) | ✅ 全自动 | 浏览器上报，**无需装本地码道 IDE** |
-| 每周 | Star Agent 实践代码仓 (+50) | ✅ 全自动 | 需绑定 GitCode |
-| 每周 | 给 Agent 实践仓提 Issue (+60) | ✅ 全自动 | 内置默认模板，支持 `data/issue_feature.md` 自定义 |
-| 每周 | 鸿蒙云端实践案例 (+100) | ✅ 全自动 | 自动使用新版免费「体验版」，不耗核时 |
-| 每周 | 给 AI 云原生实践中心提 Issue (+60) | ✅ 全自动 | 需绑定 GitCode |
-| 每月 | 作品展览馆发布作品 (+200) | ✅ 全自动 | AI 自动创作提交 |
-| 一次性 | Star Grape 开源仓 / ICT 创新赛 | ⚠️ 待人工提示 | 需绑定 GitHub / 实名认证授权，控制台会给出状态提示 |
+| 每日 | 每日签到 (+10) | ✅ | 纯 API |
+| 每日 | 体验 AI DevSpace (+30) | ✅ | 浏览器自动化 |
+| 每日 | 浏览鸿蒙案例 (+10) | ✅ | 协议/浏览器自动化 |
+| 每日 | Star 鸿蒙案例代码仓 (+30) | ✅ | 需绑定 GitCode |
+| 每日 | 体验 AI 云原生实践案例 (+30) | ✅ | 无需安装本地码道 IDE |
+| 每周 | Star Agent 实践代码仓 (+50) | ✅ | 需绑定 GitCode |
+| 每周 | 给 Agent 实践仓提 Issue (+60) | ✅ | 支持 `data/issue_feature.md` 自定义内容 |
+| 每周 | 鸿蒙云端实践案例 (+100) | ✅ | 使用免费体验版 |
+| 每周 | 给 AI 云原生实践中心提 Issue (+60) | ✅ | 需绑定 GitCode |
+| 每月 | 作品展览馆发布作品 (+200) | ✅ | AI 创作与提交；审核结果以平台为准 |
+| 一次性 | Star Grape 开源仓 / ICT 创新赛 | ⚠️ | 涉及 GitHub 绑定或实名授权时需人工处理 |
 
 ---
 
@@ -60,7 +50,7 @@
 4. 首次访问设置本地管理员账号密码。
 5. 进入 **「账号与会话」→「+ 添加华为云账号」→「Chrome 直接登录」**，扫码或账密登录（建议勾选「信任此浏览器」）。
 6. 如需执行 Star / 提 Issue 任务，点击账号卡片的 **「GitCode」** 登录并核对华为云绑定状态。
-7. 如需掉线/日报通知，前往 **「通知推送」** 按需配置飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark 或 PushPlus 并一键测试发送。
+7. 如需掉线/日报通知，前往 **「通知推送」** 按需配置飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus 或 Server酱 并一键测试发送。
 
 ---
 
@@ -88,10 +78,12 @@ docker run -d \
 ```bash
 git clone https://github.com/xiit02/hwcloud.git
 cd hwcloud
-docker compose up -d
+docker compose -p cloudgrow up -d --build
 ```
 
-> **国内服务器加速构建**：编辑 `docker-compose.yml`，把 `build.args` 下的 `USE_CN_MIRROR: "1"` 与 `GOPROXY: "https://goproxy.cn,direct"` 取消注释后再执行 `docker compose up -d --build`。
+已有源码时，在源码目录执行最后一条命令即可。
+
+> **国内构建加速**：将 `docker-compose.yml` 中现有的 `USE_CN_MIRROR: "0"` 改为 `"1"`，按需启用 `GOPROXY`，再执行 `docker compose -p cloudgrow up -d --build`。
 >
 > **在 Compose 中使用预构建镜像**：将 `docker-compose.yml` 里的 `build:` 块注释掉，取消 `# image: ghcr.io/xiit02/hwcloud:latest` 的注释即可直接拉取运行。
 
@@ -106,9 +98,11 @@ docker compose up -d
 
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `CLOUDGROW_HOME` | 程序所在目录（Docker 为 `/data`） | 账号、状态、日志与配置存储根目录 |
+| `CLOUDGROW_HOME` | 自动探测（Docker 为 `/data`） | 数据根目录；建议显式设置。未设置时沿当前/可执行目录祖先查找运行数据标记，最后退回程序目录 |
+| `HWCLOUD_HOME` | 空 | 旧名称，优先级低于 `CLOUDGROW_HOME` |
+| `HWCLOUD_ACCOUNT` | 空 | CLI 默认账号，显式账号上下文优先 |
 | `CLOUDGROW_ADDR` | `127.0.0.1:8899`（Docker 为 `0.0.0.0:8899`） | Web 面板监听地址 |
-| `CHROME_PATH` | 自动探测 | 自定义 Chrome / Chromium 可执行文件路径 |
+| `CHROME_PATH` / `CHROMIUM_PATH` | 自动探测 | 自定义 Chrome / Chromium 可执行文件路径 |
 | `PLAYWRIGHT_DRIVER_PATH` | 自动探测内置驱动 | 指定 `playwright-driver` 目录 |
 | `TZ` | `Asia/Shanghai` | 定时巡航时区 |
 
@@ -116,7 +110,7 @@ docker compose up -d
 
 ## 部署方式三：源码编译
 
-要求：Go 1.23+（无需 GCC / MinGW，`CGO_ENABLED=0` 纯静态编译）。
+要求：Go 1.23.1+。前端检查需要 Node.js 18+；普通构建使用 `CGO_ENABLED=0`，无需 GCC / MinGW。
 
 ### Windows 编译
 
@@ -140,27 +134,45 @@ go run ./cmd/cloudgrow install-driver dist\third_party\playwright-driver
 bash scripts/install_linux.sh --cn
 ```
 
-### 运行单元测试
+### 构建与验证
 
 ```bash
+go build ./cmd/... ./internal/...
 go test -count=1 ./cmd/... ./internal/...
+go vet ./cmd/... ./internal/...
+node --check internal/web/static/app.js
+node scripts/tests/empty-account.test.cjs
+node scripts/tests/gitcode-credentials.test.cjs
 ```
+
+运行 `go test -race` 还需安装对应平台的 C 工具链。
 
 ---
 
 ## 自动发版与 CI/CD
 
-仓库已内置两套 GitHub Actions 工作流：
-- **[.github/workflows/ci.yml](.github/workflows/ci.yml)**：每次 Push / PR 自动在 Linux 与 Windows 上跑前端语法检查、全量 Go 单测、跨平台编译与 Docker 实机启动自检。
-- **[.github/workflows/release.yml](.github/workflows/release.yml)**：推送 `v*` 标签（或在 Actions 页面手动点击运行）自动打包发布 `cloudgrow-win-amd64.zip`、`cloudgrow-linux-amd64.tar.gz`、`SHA256SUMS.txt` 到 **[Releases](https://github.com/xiit02/hwcloud/releases)**，并推送 `linux/amd64` + `linux/arm64` 多架构镜像至 `ghcr.io/xiit02/hwcloud`。
+- **[CI](.github/workflows/ci.yml)**：Go 单测、前端回归、跨平台编译和 Docker 启动检查。
+- **[Release](.github/workflows/release.yml)**：推送 `v*` 标签或手动触发，生成 Windows/Linux 发布包、校验和及多架构 Docker 镜像。发布说明按对应版本从 [更新日志](CHANGELOG.md) 生成。
+
+维护者可用 Python 3 预览发布说明：
+
+```bash
+python scripts/release_notes.py --tag v3.2.3 --repo xiit02/hwcloud --output release-notes.md
+```
 
 ---
 
+## 使用须知
+
+- **GitCode 登录与绑定不同**：三站已绑定不代表本机已登录。新账密验证成功才保存，失败保留原配置；删除本地数据不会解除远端绑定。
+- 会话过期或平台风控时可能需要滑块、短信等人工验证。Docker 用户可通过 noVNC 完成，不能保证全程免验证。
+- 绑定查询失败表示状态暂时未知，可稍后重试，不必据此重复授权。任务提交成功后，积分同步或作品审核仍可能需要等待。
+
 ## 隐私与安全说明
 
-- 所有账号 Cookie、Chrome Profile、可选密码、管理员凭据（加盐哈希）及推送 Key 均仅保存在本地 `accounts/`、`state/`、`logs/` 目录（Docker 下为 `/data` 挂载卷），绝不上传任何第三方服务器。
-- `.gitignore` 与 `.dockerignore` 默认屏蔽上述运行目录，请勿将运行数据提交至公开仓库。
-- 自动重登仅在已信任设备的正常会话过期场景下辅助恢复；如遇平台图形滑块或短信二次验证，程序会立即停止并推送告警等待人工确认，不会尝试绕过人机验证。
+- 账号会话、密码和推送配置保存在本地数据目录；部分敏感字段为明文，**请保护数据目录及备份，勿提交到公开仓库**。
+- 登录、任务和通知会向对应平台或所选推送服务发送必要数据。可选 Camoufox/验证码服务还可能接收认证信息或图片，启用前请确认服务可信。
+- 分享日志前请脱敏；对外部署建议使用 HTTPS，并限制管理端口的访问范围。
 
 ---
 

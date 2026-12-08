@@ -52,7 +52,7 @@
         </div>
         <div class="brand-meta">
           <div class="brand-title">CloudGrow</div>
-          <div class="brand-sub"><span class="pill-mini">v3.2</span><span id="brandModeText">托盘运行中</span></div>
+          <div class="brand-sub"><span class="pill-mini">v3.2.3</span><span id="brandModeText">托盘运行中</span></div>
         </div>
       </div>
 
@@ -484,6 +484,19 @@
                   <span class="badge badge-muted" id="listBadge-pushplus">未配置</span>
                 </div>
               </button>
+
+              <button type="button" class="channel-item" data-push-ch="serverchan" role="tab" aria-selected="false">
+                <div class="channel-left">
+                  <div class="ch-icon ch-pp">S</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">Server酱</div>
+                    <div class="ch-sub">Turbo SendKey · 支持自选通道</div>
+                  </div>
+                </div>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-serverchan">未配置</span>
+                </div>
+              </button>
             </div>
           </div>
 
@@ -818,6 +831,46 @@
                   <button type="submit" class="btn btn-primary">保存 PushPlus</button>
                   <button type="button" id="btnTestPushPlus" class="btn btn-secondary">发送测试推送</button>
                   <button type="button" id="btnClearPushPlus" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Panel 8: ServerChan Turbo -->
+            <div class="push-panel hidden" id="pushPanel-serverchan">
+              <div class="card-header">
+                <div>
+                  <h3>Server酱 推送配置</h3>
+                  <p class="card-sub">填写 Server酱 SendKey 接收任务战报与会话告警；与其他通道独立启用。</p>
+                </div>
+                <span class="badge badge-muted" id="serverchanStatusBadge">未配置</span>
+              </div>
+              <form id="serverchanForm" class="stack-form">
+                <div class="field-compact">
+                  <label for="serverchanSendkeyInput">SendKey</label>
+                  <input id="serverchanSendkeyInput" type="password" placeholder="SCT 开头的 SendKey" autocomplete="off">
+                  <div class="field-hint" id="serverchanSendkeyHint">当前 SendKey：尚未配置（留空保存保留原密钥）。</div>
+                  <div class="field-hint">在 <a href="https://sct.ftqq.com" target="_blank" rel="noopener noreferrer">Server酱官网</a> 获取 SCT 开头的 SendKey。</div>
+                </div>
+                <div class="field-compact">
+                  <label for="serverchanChannelInput">推送通道 Channel（选填）</label>
+                  <input id="serverchanChannelInput" type="text" placeholder="多个通道 ID 用 | 分隔，留空使用默认通道" autocomplete="off">
+                  <div class="field-hint">填写 Server酱后台已配置的通道 ID，多个用竖线 | 分隔。</div>
+                </div>
+                <label class="inline-check">
+                  <input type="checkbox" id="serverchanNoipCheck">
+                  <span>隐藏调用 IP（noip）</span>
+                </label>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用 Server酱 推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="serverchanEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存 Server酱</button>
+                  <button type="button" id="btnTestServerchan" class="btn btn-secondary">发送测试推送</button>
+                  <button type="button" id="btnClearServerchan" class="btn btn-ghost danger-text">清空</button>
                 </div>
               </form>
             </div>

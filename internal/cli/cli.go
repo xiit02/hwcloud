@@ -38,8 +38,8 @@ func usage() {
   delete         删除已发布文章（--draft 删草稿）
   devspace       上报「体验 AI DevSpace」行为
   notify         仅通知已结束任务（只查询积分，不执行业务）
-  daily          一键日常（签到+DevSpace+发文章+鸿蒙浏览+鸿蒙Star）
-  weekly         一键周常（云实验+Issue+Star+活动+赛事+鸿蒙云端实践）
+  daily          一键日常（签到+DevSpace+鸿蒙浏览/Star+AI云原生实践，按清单执行）
+  weekly         一键周常（Agent Star/Issue+鸿蒙实践+AI云原生Issue，按清单补齐）
   status         实践中心账号与 GitCode 绑定状态
   bind           绑定 GitCode 账号（--gitcode <用户名>）
   keepalive      用持久化 profile 刷新会话（失效时自动续期）
@@ -960,15 +960,16 @@ func Main(args []string) int {
 
 	case "bind":
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
-		gcUser := fs.String("gitcode", "", "要绑定的 GitCode 用户名")
+		_ = fs.String("gitcode", "", "保留参数（新版已切换为 GitCode OAuth 授权绑定）")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		if *gcUser == "" {
-			return fail(fmt.Errorf("需要 --gitcode <GitCode 用户名>"))
-		}
 		ensureSession()
-		result, err := task.HohBind(*gcUser)
+		sess, err := huawei.New("")
+		if err != nil {
+			return fail(err)
+		}
+		result, err := task.HohBindGitCodeOAuth(sess, config.StateDir(), false)
 		if err != nil {
 			return fail(err)
 		}

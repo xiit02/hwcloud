@@ -130,7 +130,7 @@ var syncSkipDirs = map[string]bool{
 
 func SyncStateDir(srcDir, dstDir string) error {
 	if filepath.Clean(srcDir) == filepath.Clean(dstDir) { return nil }
-	// 如果目标目录尚不存在（首次添加账号），直接原子重命名整个目录（毫秒级，避免跨挂载卷逐个拷贝上百个 Chrome 文件）。
+	// 目标目录不存在时直接原子重命名（毫秒级）。
 	if _, err := os.Stat(dstDir); os.IsNotExist(err) {
 		if err := os.MkdirAll(filepath.Dir(dstDir), 0o755); err == nil {
 			if err := os.Rename(srcDir, dstDir); err == nil {
@@ -139,6 +139,13 @@ func SyncStateDir(srcDir, dstDir string) error {
 		}
 	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil { return err }
+	// 目标已存在（重登/同名覆盖）：对 browser_profile 整体原子切换，避免逐个写上百个 Chrome 文件。
+	srcProf := filepath.Join(srcDir, "browser_profile")
+	dstProf := filepath.Join(dstDir, "browser_profile")
+	if info, err := os.Stat(srcProf); err == nil && info.IsDir() {
+		_ = os.RemoveAll(dstProf)
+		_ = os.Rename(srcProf, dstProf)
+	}
 	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil { return nil }
 		rel, err := filepath.Rel(srcDir, path)
@@ -162,36 +169,33 @@ func SyncStateDir(srcDir, dstDir string) error {
 }
 
 // extractHwidSid 从浏览器里取出 hwid_cas_sid。
-//
-// 它是华为 SDK 的设备标识，存在 localStorage 里，登录成功后才有值。
-// 设备被信任后这个值会稳定下来，之后纯协议请求带上它就能免验证码。
-//
-// 取值的几个来源按优先级：
-//  1. localStorage.hwid_cas_sid —— SDK 自己存的位置
-//  2. sessionStorage.hwid_cas_sid —— 某些流程只放 session 里
-//  3. 页面上的 hwidSDK / hwidConfig 对象
-func extractHwidSid(ctx playwright.BrowserContext, page playwright.Page) string {
-	// 先看当前页面
+func extractHwidSid(ctx playwright.BrowserContext, page playwright.Page, preCapturedSid string) string {
+	// 1. 优先用登录页轮询期间顺手抓到的，或当前页面上的 hwid_cas_sid（零额外等待）
+	if v := strings.TrimSpace(preCapturedSid); v != "" {
+		return v
+	}
 	if v := readSidFromPage(page); v != "" {
 		return v
 	}
+	// 2. 若本账号此前已保存过设备信任标识，也不再额外开标签页耗时等待
+	if oldSid, err := LoadHwidSid(); err == nil && strings.TrimSpace(oldSid) != "" {
+		return strings.TrimSpace(oldSid)
+	}
 
-	// 当前页面可能不在华为登录域下，再去开一个专门读
+	// 3. 首次登录且尚未拿到时，再快速开临时页读取（最多 3 秒）
 	tmp, err := ctx.NewPage()
 	if err != nil {
 		return ""
 	}
 	defer tmp.Close()
 
-	for _, u := range []string{
+	if _, err := tmp.Goto(
 		"https://auth.huaweicloud.com/authui/login.html?service=https%3A%2F%2Fwww.huaweicloud.com%2F&locale=zh-cn",
-	} {
-		if _, err := tmp.Goto(u, playwright.PageGotoOptions{
+		playwright.PageGotoOptions{
 			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-			Timeout:   playwright.Float(5000),
-		}); err != nil {
-			continue
-		}
+			Timeout:   playwright.Float(3000),
+		},
+	); err == nil {
 		if v := readSidFromPage(tmp); v != "" {
 			return v
 		}
@@ -265,13 +269,13 @@ func resolveHuaweiUA(page playwright.Page) string {
 	return config.DefaultUA
 }
 
-func finalizeHuaweiBrowserLogin(ctx playwright.BrowserContext, page playwright.Page, ua string, personal map[string]any) (string, error) {
+func finalizeHuaweiBrowserLogin(ctx playwright.BrowserContext, page playwright.Page, ua, preCapturedSid string, personal map[string]any) (string, error) {
 	if err := browser.SaveContextCookies(ctx, config.CookieFile()); err != nil {
 		return "", err
 	}
 
-	// 抓 hwid_cas_sid：这是设备信任的钥匙，有了它纯协议续期更稳定。
-	if sid := extractHwidSid(ctx, page); sid != "" {
+	// 抓 hwid_cas_sid：优先用登录页顺手捕获的，零额外打开页面耗时。
+	if sid := extractHwidSid(ctx, page, preCapturedSid); sid != "" {
 		if err := SaveHwidSid(sid); err != nil {
 			fmt.Printf("[!] hwid_cas_sid 保存失败：%v\n", err)
 		} else {
@@ -339,7 +343,7 @@ func tryClickTrustConfirm(page playwright.Page) bool {
 			if (!/信任此浏览器|信任此设备|信任该设备/.test(txt)) return false;
 			const hasSms = !!document.querySelector('input[placeholder*="验证码"], input[name*="code" i], input[id*="code" i]');
 			if (hasSms) return false;
-			const btns = Array.from(document.querySelectorAll('button, a, input[type="button"], input[type="submit"]'));
+			const btns = Array.from(document.querySelectorAll('button, a, input[type="button"], input[type="submit"], .hwid-btn, [role="button"], div[class*="btn"], span[class*="btn"]'));
 			for (const b of btns) {
 				if (!(b.offsetParent !== null || b.getBoundingClientRect().height > 0)) continue;
 				const label = (b.innerText || b.value || '').trim();
@@ -430,7 +434,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 	// 给持久化 Chrome Profile 一个短暂窗口看是否直接 SSO 跳转登录成功。
 	for i := 0; i < 4; i++ {
 		if m := probeLoginPage(page); m != nil {
-			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, m)
+			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, "", m)
 			if ferr != nil {
 				return nil, ferr
 			}
@@ -447,7 +451,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 		}
 		if !isHuaweiLoginURL(page.URL()) {
 			if m := probeGrowUserFromContext(ctx, ua); m != nil {
-				uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, m)
+				uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, "", m)
 				if ferr != nil {
 					return nil, ferr
 				}
@@ -471,7 +475,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 	if userLoc == nil || pwdLoc == nil {
 		// 等待输入框期间如果页面其实已经自动 SSO 跳回成长中心了，按成功收尾
 		if m := probeLoginPage(page); m != nil {
-			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, m)
+			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, "", m)
 			if ferr != nil {
 				return nil, ferr
 			}
@@ -519,11 +523,18 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 	time.Sleep(250 * time.Millisecond)
 
 	submitted := false
+	submittedSel := ""
 	for _, sel := range []string{
 		`#btn_submit`,
 		`#loginBtn`,
 		`button[ht="btn_pwdlogin_submit"]`,
 		`.hwid-login-btn`,
+		`.hwid-btn-primary:not(.hwid-disabled):has-text("登录")`,
+		`.hwid-btn-primary:not(.hwid-disabled):has-text("Log In")`,
+		`.hwid-btn.hwid-btn-primary:not(.hwid-disabled)`,
+		`.hwid-btn:has-text("登录")`,
+		`.hwid-btn:has-text("Log In")`,
+		`[role="button"]:has-text("登录")`,
 		`button:has-text("登录")`,
 		`button:has-text("Log In")`,
 		`input[type="submit"]`,
@@ -533,14 +544,17 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 		if vis, _ := btn.IsVisible(); vis {
 			if err := btn.Click(); err == nil {
 				submitted = true
+				submittedSel = sel
 				break
 			}
 		}
 	}
 	if !submitted {
 		_ = pwdLoc.Press("Enter")
+		addStep("未命中显式提交按钮，已尝试回车提交并等待跳转")
+	} else {
+		addStep("已提交账密（" + submittedSel + "），等待华为云跳转与校验响应")
 	}
-	addStep("已提交账密，等待华为云跳转与校验响应")
 
 	submitAt := time.Now()
 	time.Sleep(1500 * time.Millisecond)
@@ -548,12 +562,18 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 	deadline := time.Now().Add(35 * time.Second)
 	lastBlockerStage := ""
 	blockerHits := 0
+	var capturedSid string
 	for time.Now().Before(deadline) {
 		if page.IsClosed() {
 			return failWithDiag(&ChromeAutoLoginResult{OK: false, Stage: "login_timeout", Message: "浏览器提前关闭"})
 		}
+		if capturedSid == "" && isHuaweiLoginURL(page.URL()) {
+			if sid := readSidFromPage(page); sid != "" {
+				capturedSid = sid
+			}
+		}
 		if m := probeLoginPage(page); m != nil {
-			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, m)
+			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, capturedSid, m)
 			if ferr != nil {
 				return nil, ferr
 			}
@@ -570,7 +590,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 		}
 		if !isHuaweiLoginURL(page.URL()) {
 			if m := probeGrowUserFromContext(ctx, ua); m != nil {
-				uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, m)
+				uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, capturedSid, m)
 				if ferr != nil {
 					return nil, ferr
 				}
@@ -788,7 +808,8 @@ func classifyHuaweiLoginBlocker(snap huaweiBlockerSnapshot) *ChromeAutoLoginResu
 	}
 
 	// 4. 真正的短信/二次验证（严格排除登录页自带的「短信验证码登录」切换 Tab 误杀）
-	if snap.HasSmsInput && !snap.HasPwdInput {
+	// 注意：华为云「需要验证您的身份」弹窗会遮罩在原密码表单之上，此时底层 input[type="password"] 依然处于可见状态（HasPwdInput == true）。
+	if snap.HasSmsInput {
 		return &ChromeAutoLoginResult{
 			OK:          false,
 			Stage:       "need_sms",
@@ -806,6 +827,20 @@ func classifyHuaweiLoginBlocker(snap huaweiBlockerSnapshot) *ChromeAutoLoginResu
 					MatchedRule: "verify_dialog:" + kw,
 					Message:     "触发短信/二次验证，请手动登录",
 				}
+			}
+		}
+	}
+	modal2FA := []string{
+		"需要验证您的身份", "为了您的账号安全，请进行身份验证", "选择其他验证方式",
+		"新设备登录验证", "已向您的手机", "identity verification",
+	}
+	for _, kw := range modal2FA {
+		if strings.Contains(txtClean, kw) || strings.Contains(txtLow, strings.ToLower(kw)) {
+			return &ChromeAutoLoginResult{
+				OK:          false,
+				Stage:       "need_sms",
+				MatchedRule: "verify_modal_text:" + kw,
+				Message:     "触发短信/二次验证，请手动登录",
 			}
 		}
 	}
@@ -876,13 +911,13 @@ func inspectHuaweiLoginBlocker(page playwright.Page) *ChromeAutoLoginResult {
 			for (const inp of document.querySelectorAll('input')) {
 				if (!isVis(inp) || inp.type === 'password' || inp.type === 'hidden' || inp.type === 'checkbox' || inp.type === 'radio') continue;
 				const meta = [inp.placeholder, inp.name, inp.id, inp.getAttribute('aria-label'), inp.getAttribute('ht')].filter(Boolean).join(' ');
-				if (/验证码|sms|authcode|verifycode|otp|dynamiccode/i.test(meta)) {
+				if (/验证码|authcode|sms|verifycode|otp|dynamiccode|verification\s*code/i.test(meta)) {
 					hasSmsInput = true;
 					break;
 				}
 			}
 			let hasSendCodeBtn = false;
-			for (const el of document.querySelectorAll('button, a, span, input[type="button"]')) {
+			for (const el of document.querySelectorAll('button, a, span, input[type="button"], .hwid-btn')) {
 				if (!isVis(el)) continue;
 				const t = (el.innerText || el.value || '').trim();
 				if (t.length > 0 && t.length <= 14 && /^(获取验证码|发送验证码|重新获取|重新发送|Get code|Send code)$/i.test(t)) {
@@ -892,7 +927,7 @@ func inspectHuaweiLoginBlocker(page playwright.Page) *ChromeAutoLoginResult {
 			}
 			const hasSlider = visAny('.geetest_panel, .geetest_popup_box, .yidun_modal, .yidun_popup, #nc_1_wrapper, .nc-container, #captcha_verify, #hwid-captcha, .hwid-captcha, iframe[src*="captcha"], iframe[src*="slider"]');
 			const errorText = collectText(['[role="alert"]', '.error', '.err', '.tip-error', '.form-error', '.hwid-error', '[class*="errMsg"]', '[class*="error-tip"]', '[class*="errorTip"]']);
-			const dialogText = collectText(['[role="dialog"]', '.hwid-dialog', '.modal', '.ant-modal', '.el-dialog', '.devui-modal', '[class*="verify-modal"]', '[class*="verifyDialog"]']);
+			const dialogText = collectText(['[role="dialog"]', '.hwid-dialog', '.hwid-modal', '.tiny-modal', '.modal', '.ant-modal', '.el-dialog', '.devui-modal', '[class*="hwid-dialog"]', '[class*="verify-modal"]', '[class*="verifyDialog"]', '[class*="Dialog"]']);
 			return { url: location.href, txt, errorText, dialogText, hasPwdInput, hasSmsInput, hasSendCodeBtn, hasSlider };
 		}`)
 		if err != nil {
@@ -960,32 +995,42 @@ func LoginHuaweiUser(timeoutSec int) (string, error) {
 
 	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
 	var personal map[string]any
+	var capturedSid string
 	for i := 0; time.Now().Before(deadline); i++ {
 		if page.IsClosed() {
 			return "", fmt.Errorf("浏览器窗口被关闭，登录流程中止")
 		}
-		if !isHuaweiLoginURL(page.URL()) {
+		curURL := page.URL()
+		if isHuaweiLoginURL(curURL) {
+			// 在登录页等待扫码期间顺手读出 hwid_cas_sid，登录成功后无需再新开标签页读取。
+			if capturedSid == "" {
+				if sid := readSidFromPage(page); sid != "" {
+					capturedSid = sid
+				}
+			}
+			if i%2 == 0 {
+				if m := probeGrowUserFromContext(ctx, ua); m != nil {
+					personal = m
+					break
+				}
+			}
+		} else {
+			if m := probeGrowUserFromContext(ctx, ua); m != nil {
+				personal = m
+				break
+			}
 			if m := probeLoginPage(page); m != nil {
 				personal = m
 				break
 			}
-			if m := probeGrowUserFromContext(ctx, ua); m != nil {
-				personal = m
-				break
-			}
-		} else if i%3 == 0 {
-			if m := probeGrowUserFromContext(ctx, ua); m != nil {
-				personal = m
-				break
-			}
 		}
-		time.Sleep(1 * time.Second)
+		time.Sleep(800 * time.Millisecond)
 	}
 	if personal == nil {
 		return "", fmt.Errorf("超时未检测到登录态")
 	}
 
-	username, err := finalizeHuaweiBrowserLogin(ctx, page, ua, personal)
+	username, err := finalizeHuaweiBrowserLogin(ctx, page, ua, capturedSid, personal)
 	if err != nil {
 		return "", err
 	}

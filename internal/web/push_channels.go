@@ -95,6 +95,10 @@ func clonePushConfig(src *pushPlusConfig) pushPlusConfig {
 		cp := *src.Telegram
 		cfg.Telegram = &cp
 	}
+	if src.ServerChan != nil {
+		cp := *src.ServerChan
+		cfg.ServerChan = &cp
+	}
 	return cfg
 }
 
@@ -147,7 +151,7 @@ func (c *pushPlusConfig) anyExtraChannelOn() bool {
 	if c == nil {
 		return false
 	}
-	return c.feishuOn() || c.emailOn() || c.dingTalkOn() || c.weComOn() || c.telegramOn()
+	return c.feishuOn() || c.emailOn() || c.dingTalkOn() || c.weComOn() || c.telegramOn() || c.serverChanOn()
 }
 
 func (c *pushPlusConfig) anyChannelOn() bool {
@@ -167,7 +171,7 @@ func (c *pushPlusConfig) anyChannelConfigured() bool {
 		c.emailConfigured() ||
 		c.dingTalkConfigured() ||
 		c.weComConfigured() ||
-		c.telegramConfigured()
+		c.telegramConfigured() || c.serverChanConfigured()
 }
 
 func (c *pushPlusConfig) activeChannelNames() []string {
@@ -189,6 +193,9 @@ func (c *pushPlusConfig) activeChannelNames() []string {
 	}
 	if c.telegramOn() {
 		names = append(names, "Telegram")
+	}
+	if c.serverChanOn() {
+		names = append(names, "Server酱")
 	}
 	if c.barkOn() {
 		names = append(names, "Bark")
@@ -767,6 +774,13 @@ func sendEmailSMTPReal(cfg *emailConfig, title, content string) error {
 func (s *Server) dispatchExtraChannels(cfg *pushPlusConfig, evLabel, title, content string, isAlert bool) {
 	if cfg == nil {
 		return
+	}
+	if cfg.serverChanOn() {
+		if err := sendServerChan(cfg.ServerChan, title, content); err != nil {
+			svcLog("[推送] Server酱 发送失败（%s）：%v", evLabel, err)
+		} else {
+			svcLog("[推送] Server酱 已发送（%s）：%s", evLabel, title)
+		}
 	}
 	if cfg.feishuOn() {
 		if err := sendFeishu(cfg.Feishu, title, content, isAlert); err != nil {

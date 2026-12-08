@@ -11,9 +11,9 @@ import (
 
 // 新版成长中心（grow.developer.huaweicloud.com）的签到与任务状态。
 //
-// 旧 runDaily 的顶部预检、签到、周常 weeklyMissionDone 全部走
-// devdata 那套接口，2026-11-23 已确认下线。这里用新站 /user/tasks +
-// /user/sign-in 作为权威状态源，旧接口只作为兜底。
+// 历史任务预检与签到曾使用 devdata 接口，2026-11-23 已确认下线。
+// 当前使用新站 /user/tasks 与 /user/sign-in 作为状态源，不以旧接口
+// 的空列表或失败结果推断任务已完成。
 
 // growTaskState 是某个账号在新站的任务完成快照。
 type growTaskState struct {

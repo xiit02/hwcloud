@@ -151,6 +151,7 @@ func toInt(v any) int {
 //   - 有时模板卡片压根不渲染（页面只剩 [中][EN][Watch][Fork]，
 //     正文提示 "This repository does not support blank issue templates"）
 //   - 有时点完模板又被 SPA 弹回 /issues/create/choose
+//
 // 这些都是它自己前端的状态问题，不是代码能「一次看懂」的。
 //
 // 所以策略改成：把整条流程（导航 → 选模板 → 填表 → 提交）当成一个可重试单元，
@@ -613,7 +614,7 @@ func createIssueOnceAt(issuesNewURL, title, body, template string, headless, dry
 	// 另：Issue 一旦有参与者（评论、被指派、被 @）就**无法删除**，DELETE 返回
 	// 400 {"error_message":"There are other participants"}，页面上「删除 issue」
 	// 按钮也会变成 disabled。误发的 Issue 只能 PUT {state_event:"close"} 关掉。
-	// 这也是为什么要靠 weeklyMissionDone 先查重 —— 发出去就收不回来了。
+	// 因此任务调用方应先用成长中心 task_tag 状态查重，避免重复提交。
 	// EXPECT_RESPONSE_FIX
 	//
 	// 2026-11-25 实测：原来的正则 `/issuepr/api/v1/issue/[^/]+/issues(\?|$)`
@@ -690,6 +691,7 @@ func createIssueOnceAt(issuesNewURL, title, body, template string, headless, dry
 	}
 	return result, nil
 }
+
 // clickIssueSubmit 点击 Issue 编辑页的「提交」按钮。
 //
 // 为什么不能写死一个文案：GitCode 按浏览器语言渲染界面，
@@ -720,44 +722,6 @@ func clickIssueSubmit(page playwright.Page) error {
 
 	beforeURL := page.URL()
 
-	// ISSUE_PROBE：先记录页面结构，帮助定位「提交按钮到底在不在」
-	probe := func(tag string) {
-		raw, err := page.Evaluate(`() => {
-			const out = {btns: [], inputs: [], cm: 0, ed: 0, bodyLen: 0};
-			document.querySelectorAll('button,[role="button"]').forEach(el => {
-				const t = (el.innerText || '').trim();
-				if (!t || t.length > 28) return;
-				const r = el.getBoundingClientRect();
-				out.btns.push(t + (r.width > 0 && r.height > 0 ? '✓' : '✗') +
-					'@' + Math.round(r.y));
-			});
-			document.querySelectorAll('input,textarea').forEach(el => {
-				const r = el.getBoundingClientRect();
-				out.inputs.push((el.placeholder || el.type || '?') +
-					(r.width > 0 ? '✓' : '✗') + '@' + Math.round(r.y));
-			});
-			out.cm = document.querySelectorAll('.cm-content').length;
-			out.ed = document.querySelectorAll('[contenteditable="true"]').length;
-			out.bodyLen = (document.body.innerText || '').length;
-			return out;
-		}`)
-		if err != nil {
-			fmt.Printf("[probe-%s] 失败: %v\n", tag, err)
-			return
-		}
-		st, _ := raw.(map[string]any)
-		if st == nil {
-			fmt.Printf("[probe-%s] 返回值类型: %T\n", tag, raw)
-			return
-		}
-		fmt.Printf("[probe-%s] cm=%v ed=%v bodyLen=%v\n", tag, st["cm"], st["ed"], st["bodyLen"])
-		fmt.Printf("[probe-%s] 按钮: %v\n", tag, st["btns"])
-		fmt.Printf("[probe-%s] 输入: %v\n", tag, st["inputs"])
-		fmt.Printf("[probe-%s] URL: %s\n", tag, page.URL())
-	}
-
-	probe("点击前")
-
 	// SEARCH_BUTTON_FIX
 	// 绝不能在这里用 window.scrollTo(0, body.scrollHeight)：
 	// 实测（2026-11-25）它会让 GitCode 的 SPA 直接路由回
@@ -768,9 +732,9 @@ func clickIssueSubmit(page playwright.Page) error {
 	// 只认明确的提交文案。绝不能把「中」「EN」「Cancel」这类算进去。
 	// GitCode 按浏览器语言渲染，服务器上实测是英文 "Create issue"。
 	submitTexts := []string{
-		"新建 Issue",       // 2026-12 实测真实文案（GitCode/AtomGit 中文界面）
+		"新建 Issue", // 2026-12 实测真实文案（GitCode/AtomGit 中文界面）
 		"新建Issue",
-		"New issue",        // 2026-11-25 实测真实文案（GitCode 英文界面）
+		"New issue", // 2026-11-25 实测真实文案（GitCode 英文界面）
 		"Create issue",
 		"Submit your issue",
 		"Submit issue",
@@ -883,20 +847,20 @@ func clickIssueSubmit(page playwright.Page) error {
 		"页面反馈: %s", clicked, page.URL(), pageNow)
 }
 
-
-
-//
 // 为什么需要它：
-//   LoginGitCode 只是打开登录页然后被动等用户手动操作，适合首次交互。
-//   但 GitCode 的 access token 会不定期被服务端作废（cookie 的 expires
-//   还写着 2027 年，实际 401 了），这时就需要重新登录。
-//   每次都人工扫码太麻烦，这里改成自动填账密。
+//
+//	LoginGitCode 只是打开登录页然后被动等用户手动操作，适合首次交互。
+//	但 GitCode 的 access token 会不定期被服务端作废（cookie 的 expires
+//	还写着 2027 年，实际 401 了），这时就需要重新登录。
+//	每次都人工扫码太麻烦，这里改成自动填账密。
 //
 // 登录页结构（2026-10 实测）：
-//   需要先点「密码登录」tab，才会出现账密表单：
-//     input[placeholder="请填写用户名/邮箱"]
-//     input[placeholder="请填写密码"]
-//     button "登 录"
+//
+//	需要先点「密码登录」tab，才会出现账密表单：
+//	  input[placeholder="请填写用户名/邮箱"]
+//	  input[placeholder="请填写密码"]
+//	  button "登 录"
+//
 // FetchGitCodeUsername 从已保存的 GitCode 会话里读真实用户名。
 //
 // 为什么需要：GitCode **允许用手机号/邮箱登录**，所以用户在面板里
@@ -1000,6 +964,16 @@ func firstRunes(s string, n int) string {
 }
 
 func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any, error) {
+	return loginGitCodeAuto(account, password, timeoutSec, false)
+}
+
+// VerifyGitCodeCredentials uses an empty, disposable browser profile. A cached
+// login must never make a new, wrong password look valid, or replace live state.
+func VerifyGitCodeCredentials(account, password string, timeoutSec int) (map[string]any, error) {
+	return loginGitCodeAuto(account, password, timeoutSec, true)
+}
+
+func loginGitCodeAuto(account, password string, timeoutSec int, verifyFresh bool) (map[string]any, error) {
 	if err := browser.EnsureDriver(); err != nil {
 		return nil, err
 	}
@@ -1009,7 +983,18 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 	}
 	defer pw.Stop()
 
-	if err := os.MkdirAll(config.GitCodeProfileDir(), 0o755); err != nil {
+	profileDir := config.GitCodeProfileDir()
+	if verifyFresh {
+		if err := os.MkdirAll(config.StateDir(), 0o700); err != nil {
+			return nil, err
+		}
+		var err error
+		profileDir, err = os.MkdirTemp(config.StateDir(), ".gitcode-verify-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(profileDir) // only the exact temporary directory created above
+	} else if err := os.MkdirAll(profileDir, 0o755); err != nil {
 		return nil, err
 	}
 	// headless=false：GitCode 对无头浏览器风控更严，有头更容易过。
@@ -1017,7 +1002,7 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 	// UA 必须显式给 Chrome 的：config.UserAgent() 返回的是华为云登录时
 	// 记下的 Firefox UA，套在 Chromium 上会 UA 与指纹不一致，
 	// GitCode WAF 直接返回 418 "request has been intercepted"。
-	ctx, err := browser.LaunchPersistentUA(pw, config.GitCodeProfileDir(), false, config.DefaultUA)
+	ctx, err := browser.LaunchPersistentUA(pw, profileDir, false, config.DefaultUA)
 	if err != nil {
 		return nil, err
 	}
@@ -1257,7 +1242,7 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 			return nil, fmt.Errorf("登录窗口被关闭")
 		}
 		if v, err := page.Evaluate("() => localStorage.getItem('userInfo')"); err == nil && v != nil {
-			if s, ok := v.(string); ok && s != "" {
+			if s, ok := v.(string); ok && validGitCodeLoginUser(s) {
 				rawUser = s
 				break
 			}
@@ -1288,7 +1273,17 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 	}
 
 	time.Sleep(800 * time.Millisecond)
-	if _, err := ctx.StorageState(playwright.BrowserContextStorageStateOptions{
+	var verifiedState []byte
+	if verifyFresh {
+		st, err := ctx.StorageState()
+		if err != nil {
+			return nil, err
+		}
+		verifiedState, err = json.Marshal(st)
+		if err != nil {
+			return nil, err
+		}
+	} else if _, err := ctx.StorageState(playwright.BrowserContextStorageStateOptions{
 		Path: playwright.String(config.GitCodeStateFile()),
 	}); err != nil {
 		return nil, err
@@ -1313,8 +1308,29 @@ func LoginGitCodeAuto(account, password string, timeoutSec int) (map[string]any,
 		}
 	}
 	fmt.Printf("[+] GitCode 自动登录成功：%v\n", username)
-	fmt.Printf("[+] 会话已保存：%s\n", config.GitCodeStateFile())
-	return map[string]any{"id": user["id"], "username": username, "auto": true}, nil
+	result := map[string]any{"id": user["id"], "username": username, "auto": true}
+	if verifyFresh {
+		result["verified_storage_state"] = verifiedState // internal only; never send to UI/logs
+	} else {
+		fmt.Printf("[+] 会话已保存：%s\n", config.GitCodeStateFile())
+	}
+	return result, nil
+}
+
+func validGitCodeLoginUser(raw string) bool {
+	var user map[string]any
+	if json.Unmarshal([]byte(raw), &user) != nil || user == nil {
+		return false
+	}
+	for _, k := range []string{"id", "username", "login"} {
+		if v, ok := user[k].(string); ok && strings.TrimSpace(v) != "" {
+			return true
+		}
+		if v, ok := user[k].(float64); ok && v > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func detectGitCodeLoginError(page playwright.Page) string {

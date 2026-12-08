@@ -27,8 +27,23 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Setup Python for release notes
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Verify release note generation
+        env:
+          PYTHON: python
+        run: node scripts/tests/release-notes.test.cjs
+
       - name: Check embedded frontend JS syntax
         run: node --check internal/web/static/app.js
+
+      - name: Run frontend regression tests (no network)
+        run: |
+          node scripts/tests/empty-account.test.cjs
+          node scripts/tests/gitcode-credentials.test.cjs
 
       - name: Run Go unit tests
         env:
@@ -46,10 +61,21 @@ jobs:
           rm -f cloudgrow cloudgrow.exe
 
   docker-build-check:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -61,14 +87,16 @@ jobs:
           push: false
           load: true
           tags: cloudgrow:ci
-          platforms: linux/amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: linux/${{ matrix.arch }}
+          cache-from: type=gha,scope=ci-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ci-${{ matrix.arch }}
 
       - name: Runtime smoke test (Web UI + noVNC + Chromium + Playwright driver)
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          docker run -d --name cg-ci --shm-size=1g -p 18899:8899 cloudgrow:ci
+          docker run -d --platform linux/$TARGET_ARCH --name cg-ci --shm-size=1g -p 18899:8899 cloudgrow:ci
           trap 'echo "=== container logs ==="; docker logs cg-ci || true; echo "=== vnc/x11 logs ==="; docker exec cg-ci sh -c "cat /tmp/novnc.log /tmp/x11vnc.log /tmp/xvfb.log 2>/dev/null || true" || true; docker rm -f cg-ci || true' EXIT
 
           # 1. Wait for CloudGrow web server readiness
@@ -81,18 +109,21 @@ jobs:
           done
           curl -sf http://127.0.0.1:18899/api/auth/state
 
-          # 2. Setup admin & verify /api/overview reports linux/amd64 and release mode
+          # 2. Verify ELF/Node architecture before checking the web API.
+          docker exec cg-ci /app/verify_container_arch.sh /app/cloudgrow /app/third_party/playwright-driver/node
+
+          # 3. Setup admin & verify /api/overview reports the requested platform
           curl -sf -c /tmp/cg.cookie -X POST http://127.0.0.1:18899/api/auth/setup \
             -H "Content-Type: application/json" \
             -H "Origin: http://127.0.0.1:18899" \
             -d '{"username":"admin","password":"password123"}' | grep -q '"ok":true'
 
           OV="$(curl -sf -b /tmp/cg.cookie http://127.0.0.1:18899/api/overview)"
-          echo "$OV" | grep -q '"platform":"linux/amd64"'
+          echo "$OV" | grep -q "\"platform\":\"linux/$TARGET_ARCH\""
           echo "$OV" | grep -q '"name":"CloudGrow"'
           echo "[+] /api/overview verified"
 
-          # 3. Verify authenticated /vnc/ proxy actually serves noVNC
+          # 4. Verify authenticated /vnc/ proxy actually serves noVNC
           VNC_OK=0
           for i in $(seq 1 10); do
             VNC_HTML="$(curl -sSL -w "\nHTTP_CODE:%{http_code}" -b /tmp/cg.cookie http://127.0.0.1:18899/vnc/ || true)"
@@ -109,7 +140,7 @@ jobs:
           fi
           echo "[+] /vnc/ noVNC proxy verified"
 
-          # 4. Verify Playwright driver & Chromium actually launch inside the container
+          # 5. Verify Playwright driver & Chromium actually launch inside the container
           docker exec cg-ci /app/third_party/playwright-driver/node /app/third_party/playwright-driver/package/cli.js --version
           docker exec cg-ci /usr/bin/chromium --version
           docker exec cg-ci /usr/bin/chromium --headless --no-sandbox --disable-dev-shm-usage --dump-dom http://127.0.0.1:8899/ | grep -q "CloudGrow"

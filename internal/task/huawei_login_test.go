@@ -68,6 +68,18 @@ func TestClassifyHuaweiLoginBlocker(t *testing.T) {
 	if got := classifyHuaweiLoginBlocker(multiAcc); got == nil || got.Stage != "need_manual" {
 		t.Fatalf("expected need_manual, got: %+v", got)
 	}
+
+	// 7. 华为云新版遮罩弹窗：底层密码框仍可见，叠加显示「需要验证您的身份」与短信验证码输入框（即使弹窗外层 class 未被 collectText 命中也应立即检出）
+	overlaySms := huaweiBlockerSnapshot{
+		URL:            "https://auth.huaweicloud.com/authui/login.html",
+		Text:           "手机号登录 密码登录 登录 需要验证您的身份 为了您的账号安全，请进行身份验证。 请输入 176******89 的验证码 获取验证码 选择其他验证方式 取消 验证",
+		HasPwdInput:    true,
+		HasSmsInput:    true,
+		HasSendCodeBtn: true,
+	}
+	if got := classifyHuaweiLoginBlocker(overlaySms); got == nil || got.Stage != "need_sms" {
+		t.Fatalf("expected need_sms for overlay SMS verification modal, got: %+v", got)
+	}
 }
 
 func TestIsHuaweiLoginURL(t *testing.T) {

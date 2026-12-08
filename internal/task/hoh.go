@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"cloudgrow/internal/huawei"
 )
@@ -27,8 +29,8 @@ type hohUser struct {
 	UserID   string `json:"userId"`
 }
 
-// hohRequest 用会话 cookie 打实践中心接口。
-func hohRequest(session *huawei.Session, method, path string, payload any) ([]byte, error) {
+// hohRequestTimeout 用会话 cookie 打实践中心接口，支持自定义只读查询超时。
+func hohRequestTimeout(session *huawei.Session, method, path string, payload any, timeout time.Duration) ([]byte, error) {
 	var body io.Reader
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -49,7 +51,13 @@ func hohRequest(session *huawei.Session, method, path string, payload any) ([]by
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := session.HTTPClient().Do(req)
+	cli := session.HTTPClient()
+	if timeout > 0 {
+		copied := *cli
+		copied.Timeout = timeout
+		cli = &copied
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -61,9 +69,13 @@ func hohRequest(session *huawei.Session, method, path string, payload any) ([]by
 	return data, nil
 }
 
-// hohLogin 读 JSONP 里的登录信息。
-func hohLogin(session *huawei.Session) (*hohUser, error) {
-	data, err := hohRequest(session, http.MethodGet, hohLoginPath, nil)
+// hohRequest 用会话 cookie 打实践中心接口。
+func hohRequest(session *huawei.Session, method, path string, payload any) ([]byte, error) {
+	return hohRequestTimeout(session, method, path, payload, 0)
+}
+
+func hohLoginTimeout(session *huawei.Session, timeout time.Duration) (*hohUser, error) {
+	data, err := hohRequestTimeout(session, http.MethodGet, hohLoginPath, nil, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -83,76 +95,195 @@ func hohLogin(session *huawei.Session) (*hohUser, error) {
 	return &u, nil
 }
 
-// HohStatus 返回实践中心的账号与 GitCode 绑定状态。
-func HohStatus() (map[string]any, error) {
-	session, err := huawei.New("")
-	if err != nil {
-		return nil, err
-	}
-	u, err := hohLogin(session)
+// hohLogin 读 JSONP 里的登录信息。
+func hohLogin(session *huawei.Session) (*hohUser, error) {
+	return hohLoginTimeout(session, 0)
+}
+
+func hohStatusWithSession(session *huawei.Session, force bool) (map[string]any, error) {
+	return hohStatusWithSessionTimeout(session, force, 0)
+}
+
+func hohStatusWithSessionTimeout(session *huawei.Session, force bool, timeout time.Duration) (map[string]any, error) {
+	u, err := hohLoginTimeout(session, timeout)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]any{
 		"username":  u.Username,
 		"domain_id": u.DomainID,
+		"user_id":   u.UserID,
 		"bound":     false,
 	}
-	data, err := hohRequest(session, http.MethodGet, hohBindingPath+u.Username, nil)
-	if err == nil {
-		var bind map[string]any
-		if json.Unmarshal(data, &bind) == nil {
-			if b, ok := bind["bound"].(bool); ok {
-				out["bound"] = b
-			}
-			out["binding"] = bind["binding"]
-		}
+	q := url.Values{}
+	q.Set("hw_account_name", u.Username)
+	if u.DomainID != "" {
+		q.Set("hw_domain_id", u.DomainID)
 	}
+	if force {
+		q.Set("force", "1")
+	}
+	data, err := hohRequestTimeout(session, http.MethodGet, "/api/binding/status?"+q.Encode(), nil, timeout)
+	if err != nil {
+		return nil, fmt.Errorf("查询 Agent 实践中心绑定状态失败: %w", err)
+	}
+	var bind map[string]any
+	if err := json.Unmarshal(data, &bind); err != nil {
+		return nil, fmt.Errorf("解析 Agent 实践中心绑定状态失败: %w", err)
+	}
+	if b, ok := bind["bound"].(bool); ok {
+		out["bound"] = b
+	}
+	out["binding"] = bind["binding"]
 	return out, nil
 }
 
-// HohBind 把 GitCode 账号绑定到当前华为云账号。
-//
-// 为什么必须绑定：华为云判定「每周给代码仓提 Issue」是否完成，靠的是
-// GitCode 账号 → 华为云账号的绑定关系。不绑定的话，Issue 发得再多，
-// 任务页也一直显示「未完成」（3022 实测：Issue #983 已发出，任务仍为未完成）。
-//
-// 绑定接口只需要华为云会话 + GitCode 用户名，不需要 GitCode 登录态：
-//
-//	POST /api/binding/create
-//	{"gitcode_username":"...","hw_account_name":"...","hw_domain_id":"...",
-//	 "hw_user_id":"...","hw_project_id":"..."}
-func HohBind(gitcodeUser string) (map[string]any, error) {
+// HohStatusForSessionTimeout 使用显式账号会话与超时限制查询 Agent 实践中心绑定状态。
+func HohStatusForSessionTimeout(session *huawei.Session, timeout time.Duration) (map[string]any, error) {
+	if session == nil {
+		return nil, fmt.Errorf("会话为空")
+	}
+	return hohStatusWithSessionTimeout(session, false, timeout)
+}
+
+// HohStatusForSession 使用显式账号会话查询 Agent 实践中心（hands-on-agent）的 GitCode 绑定状态。
+func HohStatusForSession(session *huawei.Session) (map[string]any, error) {
+	return HohStatusForSessionTimeout(session, 0)
+}
+
+// HohStatus 返回 Agent 实践中心的账号与 GitCode 绑定状态。
+func HohStatus() (map[string]any, error) {
 	session, err := huawei.New("")
 	if err != nil {
 		return nil, err
+	}
+	return hohStatusWithSession(session, false)
+}
+
+func hohOAuthAuthorizeURL(session *huawei.Session, u *hohUser) (string, error) {
+	q := url.Values{}
+	q.Set("hw_account_name", u.Username)
+	if u.DomainID != "" {
+		q.Set("hw_domain_id", u.DomainID)
+	}
+	if u.UserID != "" {
+		q.Set("hw_user_id", u.UserID)
+	}
+	startURL := hohBase + "/oauth/gitcode/authorize?" + q.Encode()
+	req, err := http.NewRequest(http.MethodGet, startURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", session.UserAgent())
+	req.Header.Set("Referer", hohBase+"/")
+
+	baseCli := session.HTTPClient()
+	cli := &http.Client{
+		Jar:     baseCli.Jar,
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("获取 Agent 实践中心授权链接失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+
+	if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+		if strings.HasPrefix(loc, "/") {
+			loc = hohBase + loc
+		}
+		return loc, nil
+	}
+	if resp.StatusCode == http.StatusOK {
+		var j struct {
+			AuthorizeURL string `json:"authorize_url"`
+		}
+		if json.Unmarshal(raw, &j) == nil && strings.TrimSpace(j.AuthorizeURL) != "" {
+			return strings.TrimSpace(j.AuthorizeURL), nil
+		}
+	}
+	return "", fmt.Errorf("Agent 实践中心授权入口返回 HTTP %d: %s", resp.StatusCode, clipBody(raw))
+}
+
+// HohBindGitCodeOAuth 通过新版 GitCode OAuth (/oauth/gitcode/authorize) 完成 Agent 实践中心绑定。
+// 原 POST /api/binding/create 已于服务端停用并返回 HTTP 410 (binding_create_disabled)。
+func HohBindGitCodeOAuth(session *huawei.Session, stateDir string, headless bool) (map[string]any, error) {
+	if session == nil {
+		return nil, fmt.Errorf("华为云会话为空")
 	}
 	u, err := hohLogin(session)
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]string{
-		"gitcode_username": gitcodeUser,
-		"hw_account_name":  u.Username,
-		"hw_domain_id":     u.DomainID,
-		"hw_user_id":       u.UserID,
-		"hw_project_id":    "",
+	if st, err := hohStatusWithSession(session, true); err == nil {
+		if bound, _ := st["bound"].(bool); bound {
+			return map[string]any{
+				"ok":       true,
+				"already":  true,
+				"bound":    true,
+				"binding":  st["binding"],
+				"username": u.Username,
+				"msg":      "Agent 实践中心已绑定，无需重复",
+			}, nil
+		}
 	}
-	data, err := hohRequest(session, http.MethodPost, "/api/binding/create", payload)
+
+	authURL, err := hohOAuthAuthorizeURL(session, u)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]any{"gitcode_username": gitcodeUser, "hw_account_name": u.Username}
-	var resp map[string]any
-	if json.Unmarshal(data, &resp) == nil {
-		out["response"] = resp
+
+	oauthRes, err := runGitCodeOAuthAuthorize(stateDir, authURL, headless)
+	if err != nil {
+		return nil, err
 	}
-	// 复核：绑定接口返回成功不代表真的写进去了，再查一次状态
-	if st, err := HohStatus(); err == nil {
-		out["bound"] = st["bound"]
-		out["binding"] = st["binding"]
+	if oauthRes.Code == "" {
+		return map[string]any{
+			"ok":      false,
+			"clicked": oauthRes.Clicked,
+			"url":     oauthRes.FinalURL,
+			"page":    oauthRes.PageSnippet,
+			"msg":     "未拿到 GitCode OAuth code（请确认 GitCode 登录态有效或在远程桌面完成授权确认）",
+		}, nil
 	}
-	return out, nil
+
+	// 检查浏览器命中回调后服务端是否已完成绑定；若尚未生效则携带华为云 Cookie 补打回调一次。
+	st, stErr := hohStatusWithSession(session, true)
+	if stErr == nil {
+		if bound, _ := st["bound"].(bool); bound {
+			return map[string]any{
+				"ok":       true,
+				"bound":    true,
+				"binding":  st["binding"],
+				"username": u.Username,
+				"msg":      "Agent 实践中心 GitCode OAuth 绑定成功",
+			}, nil
+		}
+	}
+	if oauthRes.CallbackPath != "" {
+		_, _ = hohRequest(session, http.MethodGet, oauthRes.CallbackPath, nil)
+		st, stErr = hohStatusWithSession(session, true)
+		if stErr == nil {
+			if bound, _ := st["bound"].(bool); bound {
+				return map[string]any{
+					"ok":       true,
+					"bound":    true,
+					"binding":  st["binding"],
+					"username": u.Username,
+					"msg":      "Agent 实践中心 GitCode OAuth 绑定成功",
+				}, nil
+			}
+		}
+	}
+	return map[string]any{
+		"ok":    false,
+		"bound": false,
+		"msg":   "OAuth 授权回调已完成，但 Agent 实践中心暂未返回已绑定状态，请稍后刷新重试",
+	}, nil
 }
 
 // HohTaskStatus 返回实践中心的账号绑定事实（GitHub / GitCode 是否已绑定）。

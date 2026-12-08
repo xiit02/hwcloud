@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v3.2.2)"
+        description: "Release tag (e.g. v3.2.3)"
         required: true
-        default: "v3.2.2"
+        default: "v3.2.3"
       notes:
         description: "Optional custom release notes (leave empty to auto-extract from CHANGELOG.md)"
         required: false
@@ -23,8 +23,10 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Checkout
+      - name: Checkout release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -58,8 +60,10 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -86,11 +90,59 @@ jobs:
           name: cloudgrow-linux-amd64
           path: dist/cloudgrow-linux-amd64.tar.gz
 
+  verify-docker:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build target image before publishing
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          platforms: linux/${{ matrix.arch }}
+          tags: cloudgrow:verify
+          cache-from: type=gha,scope=release-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.arch }}
+
+      - name: Verify architecture and native container startup
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker run -d --platform linux/$TARGET_ARCH --name cg-release-check --shm-size=1g cloudgrow:verify
+          trap 'docker logs cg-release-check || true; docker rm -f cg-release-check || true' EXIT
+          docker exec cg-release-check /app/verify_container_arch.sh /app/cloudgrow /app/third_party/playwright-driver/node
+          docker exec cg-release-check curl --retry 30 --retry-connrefused --retry-delay 1 --retry-max-time 60 -sf http://127.0.0.1:8899/api/auth/state
+          docker exec cg-release-check /app/third_party/playwright-driver/node /app/third_party/playwright-driver/package/cli.js --version
+          docker exec cg-release-check /usr/bin/chromium --headless --no-sandbox --disable-dev-shm-usage --dump-dom http://127.0.0.1:8899/ | grep -q "CloudGrow"
+
   publish-docker:
+    needs: verify-docker
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -111,8 +163,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ github.event.inputs.tag || github.ref_name }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag || github.ref_name }}
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' }}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
 
@@ -124,15 +176,19 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=release-amd64
+            type=gha,scope=release-arm64
+          cache-to: type=gha,mode=max,scope=release-publish
 
   github-release:
     needs: [build-windows, build-linux, publish-docker]
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
@@ -160,51 +216,10 @@ jobs:
           CUSTOM_NOTES: ${{ github.event.inputs.notes }}
           REPO: ${{ github.repository }}
         run: |
-          python3 - <<'PY'
-          import os, pathlib, re
-
-          tag = os.environ.get("RELEASE_TAG", "").strip()
-          custom = os.environ.get("CUSTOM_NOTES", "").strip()
-          repo = os.environ.get("REPO", "xiit02/hwcloud").strip()
-          body_section = ""
-
-          if custom:
-              body_section = custom
-          elif pathlib.Path("CHANGELOG.md").is_file():
-              text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
-              sections = re.split(r"(?m)^##\s+", text)
-              matched = ""
-              first = ""
-              for sec in sections[1:]:
-                  lines = sec.splitlines()
-                  if not lines:
-                      continue
-                  heading = lines[0].strip().strip("[]")
-                  content = "\n".join(lines[1:]).strip()
-                  if not first and content:
-                      first = content
-                  if tag and (heading == tag or heading.startswith(tag + " ") or heading.lstrip("v") == tag.lstrip("v")):
-                      matched = content
-                      break
-              body_section = matched or first
-
-          parts = []
-          if body_section:
-              parts.append(body_section)
-          parts.append(
-              "### 下载与无损升级说明\n\n"
-              "- **Windows 桌面 / 云电脑**：下载下方 `cloudgrow-win-amd64.zip` 解压即可运行；**老版本升级**只需先退出托盘程序，用新版 `cloudgrow.exe` 覆盖原文件即可，已有 `accounts/`、`state/` 配置与登录态会自动保留。\n"
-              "- **Linux Docker / NAS**：直接拉取最新多架构镜像（`amd64` / `arm64`），挂载卷数据自动保留：\n"
-              "  ```bash\n"
-              f"  docker pull ghcr.io/{repo}:latest\n"
-              "  ```\n"
-              "- **Linux 裸机包**：下载 `cloudgrow-linux-amd64.tar.gz` 解压运行，完整部署说明见仓库 [README.md](https://github.com/"
-              f"{repo}#readme)。\n"
-              "- **文件校验**：所有成品的 SHA256 校验和已附在 `SHA256SUMS.txt` 中。"
-          )
-          pathlib.Path("release-notes.md").write_text("\n\n---\n\n".join(parts) + "\n", encoding="utf-8")
-          PY
-          cat release-notes.md
+          python3 scripts/release_notes.py \
+            --tag "$RELEASE_TAG" \
+            --repo "$REPO" \
+            --output release-notes.md
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -212,7 +227,7 @@ jobs:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           name: CloudGrow ${{ github.event.inputs.tag || github.ref_name }}
           body_path: release-notes.md
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             release-files/cloudgrow-win-amd64.zip
             release-files/cloudgrow-linux-amd64.tar.gz

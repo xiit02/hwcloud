@@ -96,6 +96,55 @@ func (s *Server) recordKeepAliveTelemetry(id string, res *task.KeepAliveResult, 
 	s.teleMu.Unlock()
 }
 
+// markAccountLiveCache 立即同步探测缓存、SSO 状态与（异步）积分缓存，
+// 确保登录或重登成功后前端立刻显示「在线」而不会被登录前的旧离线快照覆盖。
+func (s *Server) markAccountLiveCache(id, username, msg string, remainDays float64) {
+	now := time.Now()
+	beans := -1
+	if e, ok := cachedPointsEntry(id); ok {
+		beans = e.Points
+	}
+	s.probeMu.Lock()
+	if s.probeCache == nil {
+		s.probeCache = map[string]probeSnapshot{}
+	}
+	s.probeCache[id] = probeSnapshot{
+		Alive:    true,
+		Username: username,
+		Remain:   remainDays,
+		Beans:    beans,
+		At:       now,
+	}
+	s.probeMu.Unlock()
+
+	s.teleMu.Lock()
+	if s.ssoStates == nil {
+		s.ssoStates = map[string]SSOState{}
+	}
+	if msg == "" {
+		msg = "登录成功 · 会话已就绪"
+	}
+	s.ssoStates[id] = SSOState{
+		SSOAlive:  true,
+		AuthCode:  201,
+		GrowAlive: true,
+		Message:   msg,
+		UpdatedAt: now.Format("15:04:05"),
+	}
+	s.teleMu.Unlock()
+
+	go func(accID string) {
+		if n, ok := refreshAccountBeans(accID); ok {
+			s.probeMu.Lock()
+			if cur, exists := s.probeCache[accID]; exists && cur.Alive {
+				cur.Beans = n
+				s.probeCache[accID] = cur
+			}
+			s.probeMu.Unlock()
+		}
+	}(id)
+}
+
 func (s *Server) setKeepAliveCycle(last, next time.Time) {
 	s.teleMu.Lock()
 	s.lastKeepAliveAt = last
@@ -368,26 +417,27 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		accountsOut = append(accountsOut, map[string]any{
-			"id":                 a.ID,
-			"phone":              a.Phone,
-			"login_account":      resolveLoginTarget(a),
-			"remark":             a.Remark,
-			"trusted":         a.Trusted,
-			"alive":           alive,
-			"username":        uname,
-			"remain_days":     remain,
-			"last_check":      lastCheck,
-			"last_error":      a.LastError,
-			"last_sign":       a.LastSign,
-			"password_saved":     a.Password != "",
-			"auto_keep_alive":    a.AutoKeepAliveOn(),
-			"gitcode_user":       a.GitCodeUser,
-			"gitcode_pass_saved": a.GitCodePass != "",
-			"gitcode_bind_state": a.GitCodeBindState,
-			"gitcode_bind_msg":   a.GitCodeBindMsg,
-			"gitcode_bind_at":    a.GitCodeBindAt,
-			"beans":              beans,
-			"sso":                sso,
+			"id":                  a.ID,
+			"phone":               a.Phone,
+			"login_account":       resolveLoginTarget(a),
+			"remark":              a.Remark,
+			"trusted":             a.Trusted,
+			"alive":               alive,
+			"username":            uname,
+			"remain_days":         remain,
+			"last_check":          lastCheck,
+			"last_error":          a.LastError,
+			"last_sign":           a.LastSign,
+			"password_saved":      a.Password != "",
+			"auto_keep_alive":     a.AutoKeepAliveOn(),
+			"gitcode_user":        a.GitCodeUser,
+			"gitcode_pass_saved":  a.GitCodePass != "",
+			"gitcode_bind_state":  a.GitCodeBindState,
+			"gitcode_bind_msg":    a.GitCodeBindMsg,
+			"gitcode_bind_at":     a.GitCodeBindAt,
+			"gitcode_bind_detail": s.snapshotGitCodeDetail(a.ID),
+			"beans":               beans,
+			"sso":                 sso,
 		})
 	}
 	s.refreshProbesAsync()
@@ -444,6 +494,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		pushKind = "wecom"
 	case pushCfg != nil && pushCfg.telegramOn():
 		pushKind = "telegram"
+	case pushCfg != nil && pushCfg.serverChanOn():
+		pushKind = "serverchan"
 	case barkOn || (pushCfg != nil && pushCfg.effectiveBarkURL() != ""):
 		pushKind = "bark"
 	case ppOn || (pushCfg != nil && pushCfg.effectivePushPlusToken() != ""):
@@ -533,7 +585,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"app": map[string]any{
 			"name":                   "CloudGrow",
-			"version":                "3.2",
+			"version":                "3.2.3",
 			"platform":               runtime.GOOS + "/" + runtime.GOARCH,
 			"home":                   config.Root(),
 			"tray_mode":              trayOn,
