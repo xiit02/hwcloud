@@ -143,5 +143,6 @@ jobs:
           # 5. Verify Playwright driver & Chromium actually launch inside the container
           docker exec cg-ci /app/third_party/playwright-driver/node /app/third_party/playwright-driver/package/cli.js --version
           docker exec cg-ci /usr/bin/chromium --version
-          docker exec cg-ci /usr/bin/chromium --headless --no-sandbox --disable-dev-shm-usage --dump-dom http://127.0.0.1:8899/ | grep -q "CloudGrow"
+          docker exec cg-ci /usr/bin/chromium --headless --no-sandbox --disable-dev-shm-usage --dump-dom http://127.0.0.1:8899/ > /tmp/cg-ci-dom.html
+          grep -q "CloudGrow" /tmp/cg-ci-dom.html
           echo "[+] Chromium headless launch verified"

@@ -133,7 +133,8 @@ jobs:
           docker exec cg-release-check /app/verify_container_arch.sh /app/cloudgrow /app/third_party/playwright-driver/node
           docker exec cg-release-check curl --retry 30 --retry-connrefused --retry-delay 1 --retry-max-time 60 -sf http://127.0.0.1:8899/api/auth/state
           docker exec cg-release-check /app/third_party/playwright-driver/node /app/third_party/playwright-driver/package/cli.js --version
-          docker exec cg-release-check /usr/bin/chromium --headless --no-sandbox --disable-dev-shm-usage --dump-dom http://127.0.0.1:8899/ | grep -q "CloudGrow"
+          docker exec cg-release-check /usr/bin/chromium --headless --no-sandbox --disable-dev-shm-usage --dump-dom http://127.0.0.1:8899/ > /tmp/cg-dom.html
+          grep -q "CloudGrow" /tmp/cg-dom.html
 
   publish-docker:
     needs: verify-docker
