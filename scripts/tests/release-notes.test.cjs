@@ -22,8 +22,8 @@ try {
   assert(latest.includes('v3.2.5/cloudgrow-win-amd64.zip'));
   assert(latest.includes('ghcr.io/example/project:3.2.5'));
   assert(latest.includes('/compare/v3.2.3...v3.2.5'));
-  assert(latest.includes('Server酱'));
-  assert(latest.includes('先验证后保存'));
+  assert(latest.includes('按账号选择任务'));
+  assert(latest.includes('码道活动积分'));
   assert(latest.includes('### Windows 桌面 / 云电脑'));
   assert(!/<\/?(?:details|summary)\b/i.test(latest));
   assert.equal(run('v3.2.2').status,0);
