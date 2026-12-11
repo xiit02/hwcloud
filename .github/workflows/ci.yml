@@ -44,6 +44,7 @@ jobs:
         run: |
           node scripts/tests/empty-account.test.cjs
           node scripts/tests/gitcode-credentials.test.cjs
+          node scripts/tests/task-policy.test.cjs
 
       - name: Run Go unit tests
         env:

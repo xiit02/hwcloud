@@ -37,8 +37,8 @@ func TestOverviewEndpointReturnsStructuredDashboardJSON(t *testing.T) {
 		t.Fatalf("unexpected app block: %+v", payload["app"])
 	}
 	pipeline, ok := payload["pipeline"].([]any)
-	if !ok || len(pipeline) != 6 {
-		t.Fatalf("expected 6 pipeline steps, got %d", len(pipeline))
+	if !ok || len(pipeline) != 7 {
+		t.Fatalf("expected 7 pipeline steps, got %d", len(pipeline))
 	}
 	trend, ok := payload["trend_7d"].([]any)
 	if !ok || len(trend) != 7 {

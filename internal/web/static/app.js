@@ -167,12 +167,12 @@
     logs: '实时运行日志',
   };
   const VIEW_SUBTITLES = {
-    overview: '24 小时无人值守 · 云电脑常驻巡航',
-    accounts: '多账号 Chrome 持久化 Profile 隔离与 SSO 会话管理',
-    pipeline: '日常、周常与月度展览馆任务进度及单步重跑调试',
-    scheduler: '专为云电脑挂机设计 · 统一串行巡航，自动防重与补漏',
-    push: '飞书 · 邮箱 SMTP · 钉钉 · 企业微信 · Telegram · Bark · PushPlus · Server酱 多通道独立告警配置',
-    logs: '结构化运行终端 · 按任务阶段与通道快速筛选排查',
+    overview: '进度、当前执行与需要处理的事项',
+    accounts: '集中管理登录、凭据与 GitCode 绑定',
+    pipeline: '查看执行明细与已选任务，按需单项重跑',
+    scheduler: '执行计划决定时间，任务选择决定范围',
+    push: '选择推送通道，设置接收方式与通知事件',
+    logs: '筛选运行记录，定位异常与执行结果',
   };
 
   function setTextIfChanged(el, txt) {
@@ -180,8 +180,10 @@
   }
 
   function switchView(view) {
+    closeAllAccountMenus();
     state.view = view;
     setTextIfChanged($('viewTitle'), VIEW_TITLES[view] || '总览仪表盘');
+    setTextIfChanged($('viewCrumb'), VIEW_TITLES[view] || '总览仪表盘');
     setTextIfChanged($('viewSubtitle'), VIEW_SUBTITLES[view] || '');
     document.querySelectorAll('.nav-item').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.view === view);
@@ -193,7 +195,11 @@
       $('topbarActions').classList.toggle('hidden', view !== 'overview' && view !== 'pipeline');
     }
     if (state.overview) renderOverview(state.overview);
-    if (view === 'scheduler') loadScheduler();
+    if (view === 'scheduler') {
+      loadScheduler();
+      syncTaskPolicyAccounts();
+      if (taskPolicy.tab === 'tasks' && taskPolicy.accountId && !taskPolicy.loaded && !taskPolicy.busy) loadTaskPolicy();
+    }
     if (view === 'push') loadPushConfig();
     if (view === 'logs') loadFullLogs();
   }
@@ -207,12 +213,18 @@
 
   // ===== Modal Helpers =====
   function openModal(title, html) {
+    $('modalBody').classList.remove('account-detail-body');
+    $('modalBackdrop').classList.remove('account-drawer-open');
+    $('modalDialog').classList.remove('account-drawer', 'modal-wide', 'credentials-dialog', 'gitcode-dialog');
     $('modalTitle').textContent = title;
     $('modalBody').innerHTML = html;
     $('modalBackdrop').classList.remove('hidden');
   }
   function closeModal() {
     $('modalBackdrop').classList.add('hidden');
+    $('modalBackdrop').classList.remove('account-drawer-open');
+    $('modalDialog').classList.remove('account-drawer', 'modal-wide', 'credentials-dialog', 'gitcode-dialog');
+    $('modalBody').classList.remove('account-detail-body');
     $('modalBody').innerHTML = '';
   }
   $('modalCloseBtn').addEventListener('click', closeModal);
@@ -257,8 +269,18 @@
     state.tickTimer = null;
   }
 
+  function updateTopbarClock() {
+    const el = $('topbarClock');
+    if (!el) return;
+    const now = new Date();
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const txt = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+    setTextIfChanged(el, txt);
+  }
+
   function updateCountdown() {
     if (document.hidden) return;
+    updateTopbarClock();
     if (!state.nextKeepaliveAtMs) {
       setTextIfChanged($('keepaliveCountdown'), '--:--');
       setTextIfChanged($('schedKeepaliveBadge'), '运行中');
@@ -302,22 +324,24 @@
   function renderPeriodicSummaries(ov) {
     const p = ov.periodic || {};
     const steps = ov.pipeline || [];
-    const dTotal = p.daily_total || 5;
-    const dDone = p.ready ? (p.daily_done || 0) : steps.filter((s) => s.key !== 'blog' && s.done).length;
-    const wTotal = p.weekly_total || 4;
-    const wDone = p.weekly_done || 0;
-    const mTotal = p.monthly_total || 1;
-    const mDone = p.monthly_done || 0;
+    const enabledSteps = steps.filter((s) => s.enabled !== false && !s.disabled && s.status !== 'disabled');
+    const dTotal = p.daily_total ?? 5;
+    const dDone = p.ready ? (p.daily_done ?? 0) : enabledSteps.filter((s) => s.key !== 'blog' && s.done).length;
+    const wTotal = p.weekly_total ?? 4;
+    const wDone = p.weekly_done ?? 0;
+    const mTotal = p.monthly_total ?? 1;
+    const mDone = p.monthly_done ?? 0;
 
     // Overview KPI 3
     setTextIfChanged($('kpiGrowBadge'), `${dDone} / ${dTotal}`);
     const pct = dTotal > 0 ? Math.min(100, Math.round((dDone / dTotal) * 100)) : 0;
     if ($('kpiDailyProgressBar')) $('kpiDailyProgressBar').style.width = pct + '%';
+    setTextIfChanged($('kpiDailyPct'), pct + '%');
     const tagEl = $('kpiGrowStateTag');
     if (tagEl) {
       const doneAll = dDone >= dTotal;
-      setTextIfChanged(tagEl, doneAll ? '全部完成' : (dDone > 0 ? '进行中' : '待执行'));
-      const cls = 'badge ' + (doneAll ? 'badge-emerald' : (dDone > 0 ? 'badge-cyan' : 'badge-muted'));
+      setTextIfChanged(tagEl, dTotal === 0 ? '全部已关闭' : (doneAll ? '全部完成' : (dDone > 0 ? '进行中' : '待执行')));
+      const cls = 'badge ' + (dTotal === 0 ? 'badge-muted' : (doneAll ? 'badge-emerald' : (dDone > 0 ? 'badge-cyan' : 'badge-muted')));
       if (tagEl.className !== cls) tagEl.className = cls;
     }
     setTextIfChanged($('kpiGrowSub'), p.ready ? `周常 ${wDone}/${wTotal} · 月度 ${mDone}/${mTotal}` : '等待成长中心进度同步…');
@@ -334,32 +358,26 @@
   function renderLogsAccountStrip(accounts) {
     const el = $('logsAccountStrip');
     if (!el) return;
-    const sig = JSON.stringify(accounts.map((a) => [a.id, a.remark, a.alive, a.beans, a.gitcode_bind_state, a.auto_keep_alive]));
+    const options = accounts.map((a) => [a.id, a.remark || a.username || a.id]);
+    const sig = JSON.stringify(options);
     if (state.sigs.logsAcc === sig) return;
     state.sigs.logsAcc = sig;
-    const pills = accounts.map((a) => {
-      const sso = a.sso || {};
-      const statusHtml = a.alive
-        ? (sso.sso_alive ? '<span class="badge badge-emerald">● SSO 在线</span>' : '<span class="badge badge-amber">● 成长在线</span>')
-        : '<span class="badge badge-red">● 离线</span>';
-      const gcHtml = a.gitcode_bind_state === 'bound'
-        ? '<span class="badge badge-cyan">GitCode 已绑定</span>'
-        : (a.gitcode_bind_state === 'partial'
-          ? '<span class="badge badge-amber">GitCode 部分绑定</span>'
-          : (a.gitcode_user ? '<span class="badge badge-amber">GitCode 待核验</span>' : ''));
-      return `
-        <div class="log-acc-pill">
-          <span class="log-acc-name">${esc(a.remark || a.username || a.id)}</span>
-          ${statusHtml}
-          <span class="log-acc-meta">积分 <strong>${a.beans >= 0 ? a.beans.toLocaleString() : '—'}</strong></span>
-          ${gcHtml}
-          <span class="log-acc-meta">自动保活：${a.auto_keep_alive ? '开' : '关'}</span>
-        </div>
-      `;
-    }).join('');
-    el.innerHTML = pills + '<button type="button" class="log-acc-add" id="btnLogsQuickAdd">+ 添加账号</button>';
-    const addBtn = $('btnLogsQuickAdd');
-    if (addBtn) addBtn.onclick = () => $('btnOpenAddAccount').click();
+    const saved = el.value;
+    el.replaceChildren(new Option('全部账号', ''), ...options.map(([id, label]) => new Option(label, id)));
+    if (options.some(([id]) => id === saved)) el.value = saved;
+  }
+
+  function renderOverviewStatus(ov, accounts, activeAcc, runningJob) {
+    const badge=$('overviewExecutionBadge');
+    badge.textContent=runningJob?'执行中':'空闲';badge.className='badge '+(runningJob?'badge-cyan':'badge-muted');
+    $('overviewExecutionTitle').textContent=runningJob?(runningJob.label||runningJob.name):accounts.length?'当前没有正在执行的任务':'添加账号，开始使用';
+    $('overviewExecutionDetail').textContent=runningJob?(runningJob.step||'正在运行…'):accounts.length?'按执行计划自动运行，也可前往任务流水线手动执行。':'在「账号与会话」完成登录后，再选择允许执行的任务。';
+    const attention=accounts.filter(a=>!a.alive||a.last_error);
+    const failed=(ov.pipeline||[]).filter(s=>s.status==='failed'&&!s.disabled&&s.enabled!==false);
+    const entries=attention.map(a=>({title:a.remark||a.username||a.id,detail:a.last_error||'会话需要处理，请前往账号页检查'})).concat(failed.map(s=>({title:s.name,detail:s.message||'任务执行未完成，请查看任务明细'})));
+    $('overviewAttentionList').innerHTML=entries.length?entries.slice(0,4).map(e=>`<li><span class="event-dot warning"></span><div><strong>${esc(e.title)}</strong><p>${esc(e.detail)}</p></div></li>`).join(''):`<li class="overview-empty-state"><span class="health-check">✓</span><div><strong>${accounts.length?'当前没有待处理事项':'等待添加账号'}</strong><p>${accounts.length?'异常与需人工验证的事项会集中显示在这里。':'添加账号后显示会话和任务状态。'}</p></div></li>`;
+    const logs=(ov.logs||[]).slice(-3).reverse();
+    $('overviewRecentActivity').innerHTML=logs.length?logs.map(e=>{const tag=normalizeLogTag(e.tag);return `<li class="recent-card-item"><div class="recent-card-top"><time>${esc(e.time||'')}</time><span class="log-tag ${tag.cls}">${esc(tag.label)}</span></div><p>${esc(String(e.message||e.raw||''))}</p></li>`;}).join(''):'<li class="recent-card-item recent-empty"><strong>暂无运行记录</strong><p>任务执行、会话保活与推送记录将实时显示在这里。</p></li>';
   }
 
   function renderOverview(ov) {
@@ -409,9 +427,47 @@
       $('activeJobBanner').classList.add('hidden');
     }
 
+    updateTopbarClock();
+    const onlineCnt = accounts.filter((a) => a.alive).length;
+    const navAccBadge = $('navAccountsBadge');
+    if (navAccBadge) {
+      navAccBadge.classList.toggle('hidden', accounts.length === 0);
+      setTextIfChanged(navAccBadge, `${onlineCnt} 在线`);
+    }
+    const pushObj = ov.push || {};
+    const navPushBadge = $('navPushBadge');
+    if (navPushBadge) {
+      navPushBadge.classList.toggle('hidden', !(pushObj.configured && pushObj.enabled));
+    }
+    const topbarStatusText = $('topbarStatusText');
+    if (topbarStatusText) {
+      setTextIfChanged(
+        topbarStatusText,
+        runningJob
+          ? `执行中 · ${runningJob.label || runningJob.name}`
+          : `后台自动巡检中 · 每 ${kaMin} 分钟`
+      );
+    }
+    setTextIfChanged($('kpiOnlineAccounts'), `${onlineCnt} / ${accounts.length}`);
+    if ($('pushPreviewAccount')) {
+      const accLabel = activeAcc ? (activeAcc.remark || activeAcc.username || activeAcc.id) : '暂未添加账号';
+      const pInfo = ov.periodic || {};
+      const dDone = pInfo.ready ? (pInfo.daily_done ?? 0) : (ov.pipeline || []).filter((s) => s.enabled !== false && !s.disabled && s.done).length;
+      const dTotal = pInfo.daily_total ?? 5;
+      setTextIfChanged($('pushPreviewAccount'), accLabel);
+      setTextIfChanged($('pushPreviewProgress'), `${dDone} / ${dTotal}（周常 ${pInfo.weekly_done ?? 0}/${pInfo.weekly_total ?? 4}）`);
+      const caPts = ov.codearts_points && Number.isFinite(ov.codearts_points.balance) ? ` · 码道 ${ov.codearts_points.balance.toLocaleString()}` : '';
+      setTextIfChanged($('pushPreviewPoints'), ov.total_points >= 0 ? `${ov.total_points.toLocaleString()} pt（今日 ${ov.today_delta >= 0 ? '+' : ''}${ov.today_delta || 0}）${caPts}` : '等待同步');
+    }
+
     if (state.view === 'overview') {
       // KPI 1: Points
       setTextIfChanged($('kpiTotalPoints'), ov.total_points >= 0 ? ov.total_points.toLocaleString() : '—');
+      const codearts = ov.codearts_points || {};
+      setTextIfChanged($('kpiCodeArtsPoints'), Number.isFinite(codearts.balance) ? `码道积分：${codearts.balance.toLocaleString()} · 当前账号` : '码道积分：待查询');
+      if ($('kpiCodeArtsPoints')) {
+        $('kpiCodeArtsPoints').title = codearts.updated_at ? `活动剩余积分 · 更新于 ${codearts.updated_at}` : '开启码道签到后自动查询，也可点击“刷新积分”';
+      }
       const d = ov.today_delta || 0;
       const dBadge = $('kpiTodayDelta');
       setTextIfChanged(dBadge, d >= 0 ? `今日 +${d}` : `今日 ${d}`);
@@ -424,26 +480,25 @@
         const ssoBadge = $('kpiSsoBadge');
         let ssoTxt, ssoCls;
         if (sso.sso_alive) {
-          ssoTxt = `● 在线 (auth=${sso.auth_code || 201})`;
-          ssoCls = 'badge-lg badge-emerald';
+          ssoTxt = `● SSO 正常`;
+          ssoCls = 'badge badge-emerald';
         } else if (activeAcc.alive) {
-          ssoTxt = '● 成长在线 · SSO待续';
-          ssoCls = 'badge-lg badge-amber';
+          ssoTxt = '● SSO 待续';
+          ssoCls = 'badge badge-amber';
         } else {
-          ssoTxt = '● 已离线 · 需重登';
-          ssoCls = 'badge-lg badge-red';
+          ssoTxt = '● 需重登';
+          ssoCls = 'badge badge-red';
         }
         setTextIfChanged(ssoBadge, ssoTxt);
         if (ssoBadge.className !== ssoCls) ssoBadge.className = ssoCls;
         setTextIfChanged($('kpiSsoSub'), sso.updated_at ? `最近触活 ${sso.updated_at} · 每 ${kaMin} 分钟` : `每 ${kaMin} 分钟自动巡检`);
 
-        const nameLabel = activeAcc.username ? `${activeAcc.id} · ${activeAcc.username}` : activeAcc.id;
-        setTextIfChanged($('overviewAccountDesc'), `当前账号：${nameLabel}`);
+
       } else {
         setTextIfChanged($('kpiSsoBadge'), '暂无账号');
-        if ($('kpiSsoBadge').className !== 'badge-lg badge-muted') $('kpiSsoBadge').className = 'badge-lg badge-muted';
+        if ($('kpiSsoBadge').className !== 'badge badge-muted') $('kpiSsoBadge').className = 'badge badge-muted';
         setTextIfChanged($('kpiSsoSub'), '添加账号后自动启用保活');
-        setTextIfChanged($('overviewAccountDesc'), '暂无账号，点击右侧「Chrome 登录」直接扫码/账密入库');
+
       }
 
       // KPI 3: Daily & Periodic progress
@@ -472,26 +527,28 @@
         } else if (push.kind === 'serverchan') {
           badgeTxt = 'Server酱 已启用';
         }
-        setTextIfChanged(pushBadge, badgeTxt);
-        if (pushBadge.className !== 'badge-lg badge-violet') pushBadge.className = 'badge-lg badge-violet';
+        setTextIfChanged(pushBadge, activeChs.length > 0 ? activeChs.slice(0, 2).join(' · ') : badgeTxt);
+        if (pushBadge.className !== 'badge badge-violet') pushBadge.className = 'badge badge-violet';
+        const cnt = activeChs.length || (push.kind === 'both' ? 2 : 1);
+        setTextIfChanged($('kpiPushCount'), `${cnt} 通道已启用`);
         const subPrefix = activeChs.length > 0 ? activeChs.join(' · ') : (push.token_masked || '已配置');
-        setTextIfChanged($('kpiPushSub'), `${subPrefix} · 任务战报 & 掉线告警`);
+        setTextIfChanged($('kpiPushSub'), `${subPrefix} · 战报与掉线告警`);
       } else {
         setTextIfChanged(pushBadge, '未启用');
-        if (pushBadge.className !== 'badge-lg badge-muted') pushBadge.className = 'badge-lg badge-muted';
-        setTextIfChanged($('kpiPushSub'), '前往「通知推送」配置飞书、邮箱等通道');
+        if (pushBadge.className !== 'badge badge-muted') pushBadge.className = 'badge badge-muted';
+        setTextIfChanged($('kpiPushCount'), '0 通道');
+        setTextIfChanged($('kpiPushSub'), '前往「通知推送」配置通道');
       }
 
-      const steps = ov.pipeline || [];
-      setTextIfChanged($('pipelineCountBadge'), `${steps.filter((s) => s.done).length}/${steps.length}`);
-      renderPipeline(steps, activeAcc ? activeAcc.id : '', 'overviewPipelineList', 'overviewPipeline');
+      renderOverviewStatus(ov, accounts, activeAcc, runningJob);
       renderTrendChart(ov.trend_7d || []);
-      renderLogTerminal($('overviewLogPreview'), ov.logs || [], 'miniLogs');
     } else if (state.view === 'pipeline') {
       renderPeriodicSummaries(ov);
       renderPipeline(ov.pipeline || [], activeAcc ? activeAcc.id : '', 'fullPipelineList', 'fullPipeline');
     } else if (state.view === 'accounts') {
       renderAccounts(accounts);
+    } else if (state.view === 'scheduler') {
+      syncTaskPolicyAccounts();
     } else if (state.view === 'logs') {
       renderLogsAccountStrip(accounts);
       loadFullLogs();
@@ -504,7 +561,7 @@
     el.dataset.boundClick = '1';
     el.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-step]');
-      if (btn) triggerSingleStep(btn.dataset.id, btn.dataset.step);
+      if (btn && !btn.disabled) triggerSingleStep(btn.dataset.id, btn.dataset.step);
     });
   }
 
@@ -515,17 +572,19 @@
     state.sigs[sigKey] = sig;
 
     const html = steps.map((st, idx) => {
-      const isSyncing = st.done && String(st.message || '').includes('同步');
-      const iconCls = isSyncing ? 'syncing' : (st.done ? 'done' : (st.status === 'failed' ? 'failed' : 'pending'));
-      const iconChar = isSyncing ? '⏳' : (st.done ? '✓' : (st.status === 'failed' ? '!' : (idx + 1)));
-      const canRerun = st.key !== 'blog' && !!accountId;
+      const disabled = st.enabled === false || !!st.disabled || st.status === 'disabled';
+      const message = disabled ? '已关闭 · 自动巡航会跳过' : (st.message || '');
+      const isSyncing = !disabled && st.done && String(message).includes('同步');
+      const iconCls = disabled ? 'disabled' : (isSyncing ? 'syncing' : (st.done ? 'done' : (st.status === 'failed' ? 'failed' : 'pending')));
+      const iconChar = disabled ? '—' : (isSyncing ? '⏳' : (st.done ? '✓' : (st.status === 'failed' ? '!' : (idx + 1))));
+      const canRerun = !disabled && st.key !== 'blog' && !!accountId;
       return `
         <div class="step-row">
           <div class="step-left">
             <span class="step-icon ${iconCls}">${iconChar}</span>
             <div style="min-width:0">
               <div class="step-title">${esc(st.name)} <span class="muted-text">· ${esc(st.mode)}</span></div>
-              <div class="step-msg" title="${esc(st.message)}">${esc(st.message)}</div>
+              <div class="step-msg" title="${esc(message)}">${esc(message)}</div>
             </div>
           </div>
           <div class="step-right">
@@ -538,56 +597,130 @@
     $(targetId).innerHTML = html;
   }
 
+  function renderPointsSparkline(series) {
+    const spark = $('kpiPointsSpark');
+    if (!spark) return;
+    const vals = series.length >= 2 ? series.map((p) => p.points) : [18, 22, 20, 27, 25, 31, 34];
+    const isDemo = series.length < 2;
+    const minV = Math.min(...vals), maxV = Math.max(...vals);
+    const w = 180, h = 28, padX = 2, padY = 4;
+    const pts = vals.map((v, i) => {
+      const x = padX + (i / (vals.length - 1)) * (w - padX * 2);
+      const r = maxV === minV ? 0.5 : (v - minV) / (maxV - minV);
+      const y = padY + (h - padY * 2) * (1 - r);
+      return { x, y };
+    });
+    let d = `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const cx = ((pts[i].x + pts[i + 1].x) / 2).toFixed(1);
+      d += ` Q${pts[i].x.toFixed(1)},${pts[i].y.toFixed(1)} ${cx},${((pts[i].y + pts[i + 1].y) / 2).toFixed(1)}`;
+    }
+    const last = pts[pts.length - 1];
+    d += ` T${last.x.toFixed(1)},${last.y.toFixed(1)}`;
+    const area = `${d} L${last.x.toFixed(1)},${h} L${pts[0].x.toFixed(1)},${h} Z`;
+    spark.innerHTML = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" style="opacity:${isDemo ? '0.35' : '1'}"><defs><linearGradient id="spFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3fb984" stop-opacity="0.20"/><stop offset="100%" stop-color="#3fb984" stop-opacity="0"/></linearGradient></defs><path d="${area}" fill="url(#spFill)"/><path d="${d}" fill="none" stroke="#3fb984" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+  }
+
+  let trendResizeBound = false;
   function renderTrendChart(series) {
+    renderPointsSparkline(series || []);
     const box = $('trendChartBox');
-    const sig = JSON.stringify(series);
+    if (!box) return;
+    if (!trendResizeBound && typeof ResizeObserver !== 'undefined') {
+      trendResizeBound = true;
+      let rafId = 0;
+      new ResizeObserver(() => {
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => {
+          if (state.view === 'overview' && state.overview) {
+            renderTrendChart(state.overview.trend_7d || []);
+          }
+        });
+      }).observe(box);
+    }
+    const boxW = Math.round(box.clientWidth || 0);
+    const w = Math.max(340, boxW || 600);
+    const h = 216;
+    const sig = JSON.stringify([series, w]);
     if (state.sigs.trend === sig) return;
     state.sigs.trend = sig;
+    const statsEl = $('trendSummaryStats');
     if (!series.length) {
-      box.innerHTML = '<div class="muted-text" style="padding:60px 0;width:100%;text-align:center">等待首次积分快照数据…</div>';
+      if (statsEl) setTextIfChanged(statsEl, '');
+      box.innerHTML = `<div class="trend-empty-state"><svg viewBox="0 0 ${w} 140" preserveAspectRatio="xMidYMid meet"><line x1="24" y1="26" x2="${w - 24}" y2="26" stroke="rgba(148,163,184,0.10)" stroke-dasharray="4,5"/><line x1="24" y1="68" x2="${w - 24}" y2="68" stroke="rgba(148,163,184,0.10)" stroke-dasharray="4,5"/><line x1="24" y1="110" x2="${w - 24}" y2="110" stroke="rgba(148,163,184,0.10)" stroke-dasharray="4,5"/><path d="M28,104 C${Math.round(w*0.25)},92 ${Math.round(w*0.45)},76 ${Math.round(w*0.62)},82 C${Math.round(w*0.78)},88 ${Math.round(w*0.88)},52 ${w-28},42" fill="none" stroke="rgba(56,189,248,0.22)" stroke-width="2" stroke-dasharray="5,5"/></svg><p>添加账号并同步积分后，这里将展示近 7 日成长趋势曲线</p></div>`;
       return;
     }
     const vals = series.map((p) => p.points);
     const minVal = Math.min(...vals);
     const maxVal = Math.max(...vals);
-    const pad = Math.max(20, Math.round((maxVal - minVal) * 0.28));
+    const avgVal = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+    const delta7 = vals.length >= 2 ? vals[vals.length - 1] - vals[0] : 0;
+    if (statsEl) {
+      setTextIfChanged(statsEl, `7日变化 ${delta7 >= 0 ? '+' : ''}${delta7.toLocaleString()} · 均值 ${avgVal.toLocaleString()}`);
+    }
+    const pad = Math.max(20, Math.round((maxVal - minVal) * 0.32));
     const lo = Math.max(0, minVal - pad);
     const hi = maxVal + pad;
-    const w = 480, h = 210, padX = 34, padY = 26, plotW = w - padX * 2, plotH = h - padY * 2;
+    const padX = 36, padTop = 32, padBottom = 30, plotW = w - padX * 2, plotH = h - padTop - padBottom;
 
     const pts = series.map((p, i) => {
       const x = padX + (series.length === 1 ? plotW / 2 : (i / (series.length - 1)) * plotW);
       const ratio = hi === lo ? 0.5 : (p.points - lo) / (hi - lo);
-      const y = padY + plotH - ratio * plotH;
+      const y = padTop + plotH - ratio * plotH;
       return { ...p, x, y };
     });
 
-    const linePath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-    const areaPath = `${linePath} L${pts[pts.length - 1].x.toFixed(1)},${(padY + plotH).toFixed(1)} L${pts[0].x.toFixed(1)},${(padY + plotH).toFixed(1)} Z`;
-    const gridYs = [0, 0.33, 0.66, 1].map((r) => (padY + plotH * r).toFixed(1));
+    let linePath = `M${pts[0].x.toFixed(1)},${pts[0].y.toFixed(1)}`;
+    if (pts.length === 2) {
+      linePath += ` L${pts[1].x.toFixed(1)},${pts[1].y.toFixed(1)}`;
+    } else if (pts.length > 2) {
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[Math.max(0, i - 1)];
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        const p3 = pts[Math.min(pts.length - 1, i + 2)];
+        const cp1x = p1.x + (p2.x - p0.x) / 6;
+        const cp1y = Math.min(padTop + plotH, Math.max(padTop, p1.y + (p2.y - p0.y) / 6));
+        const cp2x = p2.x - (p3.x - p1.x) / 6;
+        const cp2y = Math.min(padTop + plotH, Math.max(padTop, p2.y - (p3.y - p1.y) / 6));
+        linePath += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`;
+      }
+    }
+    const baseY = (padTop + plotH).toFixed(1);
+    const areaPath = `${linePath} L${pts[pts.length - 1].x.toFixed(1)},${baseY} L${pts[0].x.toFixed(1)},${baseY} Z`;
+    const gridYs = [0, 0.33, 0.66, 1].map((r) => (padTop + plotH * r).toFixed(1));
+    const avgRatio = hi === lo ? 0.5 : (avgVal - lo) / (hi - lo);
+    const avgY = (padTop + plotH - avgRatio * plotH).toFixed(1);
+    const showAllVals = pts.length <= 7 && w >= 420;
 
     box.innerHTML = `
-      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+      <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="xMidYMid meet">
         <defs>
           <linearGradient id="cgArea" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.32"/>
-            <stop offset="100%" stop-color="#10b981" stop-opacity="0.0"/>
+            <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.16"/>
+            <stop offset="100%" stop-color="#58a6ff" stop-opacity="0.0"/>
           </linearGradient>
           <linearGradient id="cgStroke" x1="0" y1="0" x2="1" y2="0">
-            <stop offset="0%" stop-color="#22d3ee"/>
-            <stop offset="100%" stop-color="#10b981"/>
+            <stop offset="0%" stop-color="#58a6ff"/>
+            <stop offset="100%" stop-color="#3fb984"/>
           </linearGradient>
         </defs>
-        ${gridYs.map((y) => `<line x1="${padX}" y1="${y}" x2="${w - padX}" y2="${y}" stroke="rgba(148,163,184,0.12)" stroke-dasharray="3,4"></line>`).join('')}
+        ${gridYs.map((y) => `<line x1="${padX}" y1="${y}" x2="${w - padX}" y2="${y}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3,4"></line>`).join('')}
+        <line x1="${padX}" y1="${avgY}" x2="${w - padX}" y2="${avgY}" stroke="rgba(148,163,184,0.20)" stroke-dasharray="4,4"></line>
         <path d="${areaPath}" fill="url(#cgArea)"></path>
-        <path d="${linePath}" fill="none" stroke="url(#cgStroke)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"></path>
-        ${pts.map((p) => `
-          <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="4" fill="#10b981" stroke="#070b14" stroke-width="1.8">
-            <title>${esc(p.date)}: ${p.points} 积分</title>
-          </circle>
-          <text x="${p.x.toFixed(1)}" y="${h - 4}" fill="#64748b" font-size="11" text-anchor="middle">${esc(p.label)}</text>
-        `).join('')}
-        <text x="${pts[pts.length - 1].x.toFixed(1)}" y="${Math.max(15, pts[pts.length - 1].y - 10).toFixed(1)}" fill="#34d399" font-size="12" font-weight="700" text-anchor="middle">${pts[pts.length - 1].points.toLocaleString()}</text>
+        <path d="${linePath}" fill="none" stroke="url(#cgStroke)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"></path>
+        ${pts.map((p, idx) => {
+          const isLast = idx === pts.length - 1;
+          const lx = Math.min(w - 28, Math.max(28, p.x));
+          const valY = Math.max(16, p.y - 12);
+          return `
+            <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${isLast ? 4.4 : 3.5}" fill="#151922" stroke="${isLast ? '#3fb984' : '#58a6ff'}" stroke-width="2">
+              <title>${esc(p.date)}: ${p.points.toLocaleString()} 积分</title>
+            </circle>
+            ${(showAllVals || isLast) ? `<text x="${lx.toFixed(1)}" y="${valY.toFixed(1)}" fill="${isLast ? '#e2e8f0' : '#8b95a7'}" font-size="${isLast ? '12' : '11'}" font-weight="${isLast ? '600' : '500'}" text-anchor="middle">${p.points.toLocaleString()}</text>` : ''}
+            <text x="${p.x.toFixed(1)}" y="${h - 6}" fill="${isLast ? '#c4cddb' : '#6b7280'}" font-size="11" text-anchor="middle">${esc(p.label)}</text>
+          `;
+        }).join('')}
       </svg>
     `;
   }
@@ -618,6 +751,9 @@
       case 'step':
       case '单步':
         return { label: '单步', cls: 'tag-daily' };
+      case 'codearts':
+      case '码道':
+        return { label: '码道', cls: 'tag-codearts' };
       case '定时':
       case 'scheduler-v2':
         return { label: '定时', cls: 'tag-sched' };
@@ -665,7 +801,27 @@
     }
   }
 
+  function closeAllAccountMenus(exceptEl = null) {
+    document.querySelectorAll('details.account-more[open]').forEach((d) => {
+      if (d !== exceptEl) d.removeAttribute('open');
+    });
+  }
+
+  let accountMenusGlobalBound = false;
   function bindAccountsGridEvents() {
+    if (!accountMenusGlobalBound) {
+      accountMenusGlobalBound = true;
+      document.addEventListener('click', (e) => {
+        const inside = e.target.closest('details.account-more');
+        closeAllAccountMenus(inside);
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          closeAllAccountMenus();
+          if ($('modalBackdrop') && !$('modalBackdrop').classList.contains('hidden')) closeModal();
+        }
+      });
+    }
     const grid = $('accountsGrid');
     if (!grid || grid.dataset.boundEvents) return;
     grid.dataset.boundEvents = '1';
@@ -685,6 +841,11 @@
       }
     });
     grid.addEventListener('click', async (e) => {
+      if (e.target.closest('.account-menu button')) closeAllAccountMenus();
+      if(e.target.closest('[data-nav-add-account]')) return openAddAccountModal();
+      const detail=e.target.closest('[data-acc-detail]');
+      if(detail){const a=(state.overview?.accounts||[]).find(a=>a.id===detail.dataset.accDetail);if(a)openAccountDetails(a);return;}
+
       const bLogin = e.target.closest('[data-acc-login]');
       if (bLogin) return startChromeManualLogin(bLogin.dataset.accLogin, false);
 
@@ -722,66 +883,43 @@
   }
 
   // ===== Accounts View =====
+  function accountBindingLabel(a) {
+    const labels={bound:'三站已绑定',partial:'部分绑定',unbound:'未绑定',mismatch:'绑定不一致',error:'查询失败'};
+    return labels[a.gitcode_bind_state] || (a.gitcode_user?'待核验':'未配置');
+  }
+  function accountSessionBadge(a) {
+    return a.alive ? `<span class="badge ${a.sso?.sso_alive?'badge-emerald':'badge-amber'}">${a.sso?.sso_alive?'会话在线':'成长中心在线'}</span>` : '<span class="badge badge-red">需要登录</span>';
+  }
   function renderAccounts(accounts) {
     bindAccountsGridEvents();
-    const grid = $('accountsGrid');
-    const sig = JSON.stringify(accounts);
-    if (state.sigs.accounts === sig) return;
-    state.sigs.accounts = sig;
-
-    if (!accounts.length) {
-      grid.innerHTML = '<div class="card muted-text">还没有华为云账号，点击右上角「+ 添加华为云账号」直接通过 Chrome 登录即可。</div>';
-      return;
-    }
-    grid.innerHTML = accounts.map((a) => {
-      const sso = a.sso || {};
-      const statusPill = a.alive
-        ? (sso.sso_alive ? '<span class="badge badge-emerald">在线 · auth=201</span>' : '<span class="badge badge-amber">成长中心在线</span>')
-        : '<span class="badge badge-red">离线 · 需重登</span>';
-      let gcSummary = '未配置';
-      if (a.gitcode_user) {
-        if (a.gitcode_bind_state === 'bound') gcSummary = `${a.gitcode_user} (三站已绑)`;
-        else if (a.gitcode_bind_state === 'partial') gcSummary = `${a.gitcode_user} (部分绑定)`;
-        else if (a.gitcode_bind_state === 'unbound') gcSummary = `${a.gitcode_user} (未绑定)`;
-        else if (a.gitcode_bind_state === 'mismatch') gcSummary = `${a.gitcode_user} (不一致)`;
-        else gcSummary = a.gitcode_user;
-      }
-      return `
-        <div class="account-card">
-          <div class="account-head">
-            <div>
-              <div class="account-title">${esc(a.remark || a.username || a.id)}</div>
-              <div class="account-sub">ID: ${esc(a.id)} ${a.username ? '· ' + esc(a.username) : ''}</div>
-            </div>
-            ${statusPill}
-          </div>
-          <div class="account-kv">
-            <div><span>当前积分</span><strong>${a.beans >= 0 ? a.beans : '—'}</strong></div>
-            <div><span>GitCode 绑定</span><strong>${esc(gcSummary)}</strong></div>
-            <div><span>上次检查</span><strong>${esc(a.last_check || '从未')}</strong></div>
-            <div><span>SSO 触活</span><strong>${esc(sso.updated_at || '等待周期')}</strong></div>
-          </div>
-          <label class="switch-inline">
-            <span title="按「定时巡航」配置的间隔自动保活当前账号">启用后台自动保活</span>
-            <span class="switch-toggle">
-              <input type="checkbox" data-ka-toggle="${esc(a.id)}" ${a.auto_keep_alive ? 'checked' : ''}>
-              <span class="switch-slider"></span>
-            </span>
-          </label>
-          <div class="btn-group">
-            <button class="btn btn-primary btn-sm" data-acc-login="${esc(a.id)}">Chrome 重登</button>
-            <button class="btn btn-secondary btn-sm" data-acc-gitcode="${esc(a.id)}">GitCode</button>
-            <button class="btn btn-secondary btn-sm" data-acc-ka="${esc(a.id)}">立即保活</button>
-            <button class="btn btn-secondary btn-sm" data-acc-pwd="${esc(a.id)}">保存密码</button>
-            <button class="btn btn-ghost btn-sm" data-acc-remark="${esc(a.id)}" data-cur="${esc(a.remark || '')}">备注</button>
-            <button class="btn btn-ghost btn-sm danger-text" data-acc-del="${esc(a.id)}">删除</button>
-          </div>
-        </div>
-      `;
-    }).join('');
+    const query=($('accountSearch')?.value||'').trim().toLowerCase();
+    const sig=JSON.stringify([accounts,query]);if(state.sigs.accounts===sig)return;state.sigs.accounts=sig;
+    const list=accounts.filter(a=>[a.id,a.remark,a.username].some(v=>String(v||'').toLowerCase().includes(query)));
+    setTextIfChanged($('accountsCount'),`${accounts.length} 个账号 · ${accounts.filter(a=>a.alive).length} 个在线`);
+    const grid=$('accountsGrid');
+    if(!accounts.length){grid.innerHTML='<div class="card account-empty"><h3>添加你的第一个账号</h3><p class="card-sub">登录后会独立保存会话，再按需要选择任务。</p><button type="button" class="btn btn-primary" data-nav-add-account>添加华为云账号</button></div>';return;}
+    if(!list.length){grid.innerHTML='<div class="card account-empty">没有匹配的账号，请调整搜索条件。</div>';return;}
+    grid.innerHTML=`<div class="account-table"><div class="account-table-head"><span>账号</span><span>会话</span><span>积分</span><span>GitCode</span><span>自动保活</span><span>操作</span></div>${list.map(a=>{
+      const title=a.remark||a.username||a.id;
+      return `<article class="account-table-row"><div class="account-identity"><span class="account-avatar" aria-hidden="true">${esc([...title][0]||'账')}</span><div><strong>${esc(title)}</strong><small>${esc(a.id)}${a.username&&a.username!==a.id&&a.username!==title?' · '+esc(a.username):''}</small></div></div><div class="account-cell" data-label="会话">${accountSessionBadge(a)}</div><div class="account-cell account-points" data-label="积分">${a.beans>=0?Number(a.beans).toLocaleString():'—'}</div><div class="account-cell" data-label="GitCode"><span class="${a.gitcode_bind_state==='bound'?'binding-good':''}">${esc(accountBindingLabel(a))}</span></div><div class="account-cell" data-label="自动保活"><label class="switch-toggle"><input aria-label="${esc(title)}自动保活" type="checkbox" data-ka-toggle="${esc(a.id)}" ${a.auto_keep_alive?'checked':''}><span class="switch-slider"></span></label></div><div class="account-row-actions"><button type="button" class="btn btn-secondary btn-sm" data-acc-detail="${esc(a.id)}">管理</button><button type="button" class="btn btn-secondary btn-sm" data-acc-gitcode="${esc(a.id)}">GitCode</button><details class="account-more"><summary class="btn btn-ghost btn-sm" aria-label="${esc(title)}更多操作">⋯</summary><div class="account-menu"><button type="button" data-acc-login="${esc(a.id)}">重新登录</button><button type="button" data-acc-ka="${esc(a.id)}">立即保活</button><button type="button" data-acc-pwd="${esc(a.id)}">登录凭据</button><button type="button" data-acc-remark="${esc(a.id)}" data-cur="${esc(a.remark||'')}">编辑备注</button><button type="button" class="danger-text" data-acc-del="${esc(a.id)}">删除账号</button></div></details></div></article>`;
+    }).join('')}</div><p class="account-list-hint">选择“管理”查看会话详情与凭据；任务开关在定时巡航中独立设置。</p>`;
+  }
+  function openAccountDetails(a) {
+    const title=a.remark||a.username||a.id;
+    openModal('账号详情',`<section class="account-detail"><header class="account-detail-header"><span class="account-avatar large" aria-hidden="true">${esc([...title][0]||'账')}</span><div><h3>${esc(title)}</h3><p>${esc(a.id)}</p></div>${accountSessionBadge(a)}</header><div class="account-detail-summary"><div class="account-points-card"><span>当前积分</span><strong>${a.beans>=0?Number(a.beans).toLocaleString():'—'}</strong></div><div class="account-binding-card"><span>GitCode 绑定</span><strong class="${a.gitcode_bind_state==='bound'?'binding-good':''}">${esc(accountBindingLabel(a))}</strong><button type="button" id="detailGitCode" class="btn-link">管理绑定 →</button></div></div><h4>会话与任务</h4><dl class="account-detail-meta"><div><dt>上次检查</dt><dd>${esc(a.last_check||'尚未检查')}</dd></div><div><dt>SSO 触活</dt><dd>${esc(a.sso?.updated_at||'等待巡检')}</dd></div><div><dt>任务配置</dt><dd><button type="button" id="detailTaskConfig" class="btn-link">查看任务选择 →</button></dd></div></dl><label class="account-detail-keepalive"><span><strong>后台自动保活</strong><small>按设置的间隔维护当前账号会话</small></span><span class="switch-toggle"><input id="detailKeepalive" type="checkbox" ${a.auto_keep_alive?'checked':''}><span class="switch-slider"></span></span></label><h4>账号操作</h4><div class="account-detail-actions"><button type="button" id="detailLogin" class="btn btn-primary">重新登录</button><button type="button" id="detailKeepaliveNow" class="btn btn-secondary">立即保活</button><button type="button" id="detailCredentials" class="btn btn-secondary">管理登录凭据</button></div><p class="account-detail-note">登录与绑定相互独立，凭据仅保存在本地。</p></section>`);
+    $('modalBody').classList.add('account-detail-body');
+    $('modalBackdrop').classList.add('account-drawer-open');
+    $('modalDialog').classList.add('account-drawer');
+    $('detailLogin').onclick=()=>{closeModal();startChromeManualLogin(a.id,false);};
+    $('detailGitCode').onclick=()=>{closeModal();openGitCodeModal(a);};
+    $('detailKeepaliveNow').onclick=()=>triggerKeepAlive(a.id);
+    $('detailCredentials').onclick=()=>{closeModal();openSavePasswordModal(a);};
+    $('detailTaskConfig').onclick=()=>{closeModal();switchView('scheduler');taskPolicy.accountId=a.id;taskPolicy.loaded=false;setSchedulerTab('tasks');};
+    $('detailKeepalive').onchange=async e=>{const el=e.target,value=el.checked;el.disabled=true;try{const res=await api('/api/accounts/autokeepalive',{method:'POST',body:JSON.stringify({id:a.id,enabled:value})});if(res.error)throw Error(res.error);a.auto_keep_alive=value;state.sigs.accounts='';await refreshOverview();}catch(err){el.checked=!value;toast('更新失败：'+err.message,'err');}finally{el.disabled=false;}};
   }
 
   // ===== Actions & Modals =====
+  $('accountSearch').addEventListener('input',()=>renderAccounts(state.overview?.accounts||[]));
   $('accountSelector').addEventListener('change', () => {
     state.selectedAccount = $('accountSelector').value;
     refreshOverview();
@@ -848,7 +986,6 @@
     }
   }
 
-  $('btnTriggerKeepalive').addEventListener('click', () => triggerKeepAlive(state.selectedAccount));
   $('btnRunAllDaily').addEventListener('click', () => runAccountTask('all', 'daily'));
   $('btnRunDailySingle').addEventListener('click', () => {
     if (!state.selectedAccount) return toast('请先添加账号', 'err');
@@ -871,19 +1008,6 @@
     runAccountTask(state.selectedAccount, 'beans');
   });
 
-  $('btnQuickAddOrLogin').addEventListener('click', () => {
-    if (state.selectedAccount) {
-      startChromeManualLogin(state.selectedAccount, false);
-    } else {
-      openAddAccountModal();
-    }
-  });
-  $('btnQuickGitCode').addEventListener('click', () => {
-    const accounts = (state.overview && state.overview.accounts) || [];
-    const acc = accounts.find((x) => x.id === state.selectedAccount) || accounts[0];
-    if (!acc) return toast('请先添加华为云账号', 'err');
-    openGitCodeModal(acc);
-  });
   $('btnOpenAddAccount').addEventListener('click', openAddAccountModal);
 
   function openAddAccountModal() {
@@ -954,20 +1078,18 @@
     const id = acc.id || '';
     const loginDefault = acc.login_account || acc.phone || acc.username || id;
     openModal('保存华为云登录凭据', `
-      <div class="inline-alert info">保存后当会话过期时，后台会先尝试用本机 Chrome 自动填账密重登；仅触发短信/滑块或密码错误时才会推送手机告警。</div>
-      <div class="field">
-        <label>登录账号（手机号 / 华为账号名 / 邮箱）</label>
-        <input id="saveLoginAccountVal" value="${esc(loginDefault)}" placeholder="例如：13800138000 或 hw_0086...">
-      </div>
-      <div class="field">
-        <label>华为云登录密码</label>
-        <input id="savePwdVal" type="password" placeholder="输入密码（仅存在本机）">
-      </div>
-      <div class="btn-group">
-        <button id="savePwdSubmit" class="btn btn-primary">保存凭据</button>
-        <button id="savePwdCancel" class="btn btn-ghost">取消</button>
-      </div>
+      <section class="credentials-modal">
+        <div class="credentials-notice">
+          <span class="credentials-notice-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg></span>
+          <div><strong>本地凭据自动登录</strong><p>会话过期时，后台会尝试使用本机保存的凭据重新登录。</p><small>只有触发短信、滑块或密码错误时，才会推送手机告警。</small><em>仅保存在本机</em></div>
+          <aside><small>安全说明</small><strong>密码不会展示</strong><span>验证成功后才保存</span></aside>
+        </div>
+        <div class="field"><label for="saveLoginAccountVal">登录账号 <span class="credentials-account-hint">手机号 / 华为账号名 / 邮箱</span></label><input id="saveLoginAccountVal" value="${esc(loginDefault)}" placeholder="例如：13800138000 或 hw_0086..."></div>
+        <div class="field"><label for="savePwdVal">华为云登录密码</label><input id="savePwdVal" type="password" placeholder="输入密码（仅存在本机）"></div>
+        <div class="btn-group credentials-modal-actions"><button id="savePwdCancel" class="btn btn-ghost">取消</button><button id="savePwdSubmit" class="btn btn-primary">保存凭据</button></div>
+      </section>
     `);
+    $('modalDialog').classList.add('credentials-dialog');
     $('savePwdCancel').onclick = closeModal;
     $('savePwdSubmit').onclick = async () => {
       const login_account = $('saveLoginAccountVal').value.trim();
@@ -982,13 +1104,17 @@
 
   function openRemarkModal(id, cur) {
     openModal('修改账号备注', `
-      <div class="field">
-        <label>账号 ${esc(id)} 备注名称</label>
-        <input id="remarkInput" value="${esc(cur)}" placeholder="例如：主号 / 云电脑挂机">
-      </div>
-      <div class="btn-group">
-        <button id="remarkSave" class="btn btn-primary">保存</button>
-      </div>
+      <section class="remark-modal">
+        <div class="remark-account"><span class="remark-account-avatar" aria-hidden="true">${esc([...id][0]||'账')}</span><div><strong>${esc(id)}</strong><small>华为云账号备注</small></div></div>
+        <div class="field remark-field">
+          <label for="remarkInput">备注名称</label>
+          <input id="remarkInput" value="${esc(cur)}" placeholder="例如：主号 / 云电脑挂机">
+        </div>
+        <p class="remark-help">设置便于识别的名称，仅显示在本地账号列表中。</p>
+        <div class="btn-group remark-actions">
+          <button id="remarkSave" class="btn btn-primary">保存备注</button>
+        </div>
+      </section>
     `);
     $('remarkSave').onclick = async () => {
       const r = await api('/api/accounts/remark', { method: 'POST', body: JSON.stringify({ id, remark: $('remarkInput').value }) });
@@ -1000,53 +1126,65 @@
   }
 
   function renderBindBanner(st, msg, uname, detail) {
-    let banner = `<div class="inline-alert info" id="gcBindBanner">${esc(msg || '点击「刷新状态」可实时核对三处实践中心绑定')}</div>`;
+    let tone = 'info', icon = 'i';
+    let heading = msg || '点击「刷新状态」可实时核对三处实践中心绑定';
+    let description = '';
     if (st === 'bound') {
-      banner = `<div class="inline-alert ok" id="gcBindBanner">✓ ${esc(msg || `三处实践中心均已绑定（${uname || '已关联'}）`)}</div>`;
+      tone = 'ok'; icon = '✓';
+      heading = msg || `三处实践中心均已绑定（${uname || '已关联'}）`;
     } else if (st === 'partial') {
-      banner = `<div class="inline-alert warn" id="gcBindBanner">⚠ ${esc(msg || '部分实践中心未绑定，请按下方按钮补齐 OAuth 授权')}</div>`;
+      tone = 'warn'; icon = '!';
+      heading = msg || '部分实践中心未绑定，请按下方按钮补齐 OAuth 授权';
     } else if (st === 'unbound') {
-      banner = `<div class="inline-alert warn" id="gcBindBanner">⚠ ${esc(msg || 'GitCode 尚未绑定到华为云，Issue / Star 不会计入成长中心')}</div>`;
+      tone = 'warn'; icon = '!';
+      heading = 'GitCode 尚未绑定到华为云';
+      description = msg
+        ? `${msg}；请分别完成下方三站 OAuth 授权。`
+        : '请分别完成下方三站 OAuth 授权，否则 Issue / Star 不会计入成长中心。';
     } else if (st === 'mismatch' || st === 'error') {
-      banner = `<div class="inline-alert error" id="gcBindBanner">❗ ${esc(msg || '绑定状态异常')}</div>`;
+      tone = 'error'; icon = '!';
+      heading = msg || '绑定状态异常';
     }
-    if (detail && (typeof detail.hoh_bound === 'boolean' || typeof detail.aidev_bound === 'boolean' || typeof detail.harmony_bound === 'boolean' || detail.hoh_checking || detail.aidev_checking || detail.harmony_checking)) {
-      const renderSiteRow = (label, taskName, checking, bound, user, err, busyMap) => {
-        let badge = '<span class="badge badge-amber">未绑定</span>';
-        let btnHtml = `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}">OAuth 绑定</button>`;
-        if (busyMap && busyMap[taskName]) {
-          btnHtml = `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}" disabled>授权中…</button>`;
+    let banner = `<div class="inline-alert ${tone} gitcode-bind-summary" id="gcBindBanner"><span class="gitcode-summary-icon" aria-hidden="true">${icon}</span><div><strong>${esc(heading)}</strong>${description ? `<p>${esc(description)}</p>` : ''}</div></div>`;
+    detail = detail || {};
+    const renderSiteRow = (label, taskName, checking, bound, user, err, busyMap) => {
+      const knownUnbound = bound === false || st === 'unbound';
+      let badge = knownUnbound ? '<span class="badge badge-amber">未绑定</span>' : '<span class="badge badge-muted">待核对</span>';
+      let btnHtml = knownUnbound
+        ? `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}" aria-label="${label} OAuth 绑定">OAuth 绑定</button>`
+        : '<button type="button" class="btn btn-secondary btn-xs" data-site-retry>核对状态</button>';
+      if (busyMap && busyMap[taskName]) {
+        btnHtml = `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}" disabled>授权中…</button>`;
+      }
+      if (checking) {
+        badge = '<span class="badge badge-muted">核对中…</span>';
+        if (!(busyMap && busyMap[taskName])) {
+          btnHtml = `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}" disabled>查询中…</button>`;
         }
-        if (checking) {
-          badge = '<span class="badge badge-muted">核对中…</span>';
-          if (!(busyMap && busyMap[taskName])) {
-            btnHtml = `<button type="button" class="btn btn-secondary btn-xs" data-site-bind="${taskName}" disabled>查询中…</button>`;
-          }
-        } else if (err) {
-          badge = `<span class="badge badge-red" title="${esc(err)}">查询失败</span>`;
-          if (!(busyMap && busyMap[taskName])) {
-            btnHtml = '<button type="button" class="btn btn-secondary btn-xs" data-site-retry>重试查询</button>';
-          }
-        } else if (bound) {
-          badge = `<span class="badge badge-emerald">已绑定${user ? ' · ' + esc(user) : ''}</span>`;
-          btnHtml = '<span class="bind-done-tag">已生效</span>';
+      } else if (err) {
+        badge = `<span class="badge badge-red" title="${esc(err)}">查询失败</span>`;
+        if (!(busyMap && busyMap[taskName])) {
+          btnHtml = '<button type="button" class="btn btn-secondary btn-xs" data-site-retry>重试查询</button>';
         }
-        return `
-          <div class="bind-site-row">
-            <span class="bind-site-name">${label}</span>
-            <div class="bind-site-actions">${badge}${btnHtml}</div>
-          </div>
-        `;
-      };
-      const busyMap = detail._busy || null;
-      banner += `
-        <div class="bind-status-list">
-          ${renderSiteRow('Agent 实践中心', 'bindgitcode', !!detail.hoh_checking, !!detail.hoh_bound, detail.hoh_user, detail.hoh_err, busyMap)}
-          ${renderSiteRow('AI 云原生实践中心', 'aidev-bind', !!detail.aidev_checking, !!detail.aidev_bound, detail.aidev_user, detail.aidev_err, busyMap)}
-          ${renderSiteRow('鸿蒙实践中心', 'harmony-bind', !!detail.harmony_checking, !!detail.harmony_bound, detail.harmony_user, detail.harmony_err, busyMap)}
+      } else if (bound) {
+        badge = `<span class="badge badge-emerald">已绑定${user ? ' · ' + esc(user) : ''}</span>`;
+        btnHtml = '<span class="bind-done-tag">已生效</span>';
+      }
+      return `
+        <div class="bind-site-row">
+          <div class="bind-site-heading"><span class="bind-site-icon" aria-hidden="true">${{ bindgitcode: 'A', 'aidev-bind': 'AI', 'harmony-bind': 'H' }[taskName]}</span><span class="bind-site-name">${label}</span></div>
+          <div class="bind-site-actions">${badge}${btnHtml}</div>
         </div>
       `;
-    }
+    };
+    const busyMap = detail._busy || null;
+    banner += `
+      <div class="bind-status-list">
+        ${renderSiteRow('Agent 实践中心', 'bindgitcode', !!detail.hoh_checking, detail.hoh_bound, detail.hoh_user, detail.hoh_err, busyMap)}
+        ${renderSiteRow('AI 云原生实践中心', 'aidev-bind', !!detail.aidev_checking, detail.aidev_bound, detail.aidev_user, detail.aidev_err, busyMap)}
+        ${renderSiteRow('鸿蒙实践中心', 'harmony-bind', !!detail.harmony_checking, detail.harmony_bound, detail.harmony_user, detail.harmony_err, busyMap)}
+      </div>
+    `;
     return banner;
   }
 
@@ -1063,36 +1201,34 @@
     );
     const hasRows = !!acc.gitcode_user || !!acc.gitcode_bind_detail || !!state.gcDetailCache[acc.id];
     openModal('GitCode 账号与三站 OAuth 绑定', `
-      <p class="muted-text" style="margin:0 0 10px;font-size:12.5px">GitCode 账密验证成功后才会保存，供自动登录续期使用；未绑定的实践子站可点击右侧「OAuth 绑定」授权。</p>
-      <div id="gcBindBox">${renderBindBanner(acc.gitcode_bind_state, acc.gitcode_bind_msg, acc.gitcode_user, hasRows ? liveDetail : null)}</div>
-      <div class="inline-alert info">上方是华为云已有绑定关系，不代表本机 GitCode 登录成功；密码先验证后保存。</div>
-      <div class="btn-group" style="margin-bottom:12px">
-        <button type="button" id="gcCheckBindBtn" class="btn btn-secondary btn-sm">刷新三站绑定状态</button>
-      </div>
-      <div class="form-2col">
-        <div class="field-compact">
-          <label for="gcUserInput">GitCode 用户名</label>
-          <input id="gcUserInput" value="${esc(acc.gitcode_user || '')}" placeholder="输入 GitCode 用户名">
+      <section class="gitcode-modal">
+        <div class="gitcode-intro">查看实践中心授权状态，并管理用于自动登录的 GitCode 凭据。</div>
+        <div class="gitcode-bind-heading"><h4>实践中心</h4><button type="button" id="gcCheckBindBtn" class="btn btn-secondary btn-sm">刷新状态</button></div>
+        <div id="gcBindBox" class="gitcode-bind-box">${renderBindBanner(acc.gitcode_bind_state, acc.gitcode_bind_msg, acc.gitcode_user, hasRows ? liveDetail : null)}</div>
+        <p class="gitcode-independent-note">华为云绑定状态与本机 GitCode 登录相互独立。</p>
+        <div class="gitcode-credentials">
+          <div class="gitcode-section-heading"><h4>GitCode 登录凭据</h4><p>验证成功后才会保存；密码留空可保留已保存凭据。</p></div>
+          <div class="form-2col">
+            <div class="field-compact"><label for="gcUserInput">用户名</label><input id="gcUserInput" value="${esc(acc.gitcode_user || '')}" placeholder="输入 GitCode 用户名"></div>
+            <div class="field-compact"><label for="gcPassInput">密码</label><input id="gcPassInput" type="password" placeholder="${acc.gitcode_pass_saved ? '已保存密码，留空保持不变' : '输入 GitCode 密码'}"></div>
+          </div>
+          <div id="gcActionMsg" class="inline-alert info hidden"></div>
+          <p class="gitcode-security-note">登录验证失败时，本次输入不会保存。</p>
         </div>
-        <div class="field-compact">
-          <label for="gcPassInput">GitCode 密码</label>
-          <input id="gcPassInput" type="password" placeholder="${acc.gitcode_pass_saved ? '已保存密码，留空保持不变' : '输入 GitCode 密码'}">
+        <div class="gitcode-modal-actions">
+          ${vncBtn}
+          <button type="button" id="gcCloseBtn" class="btn btn-ghost">关闭</button>
+          <button type="button" id="gcSaveLoginBtn" class="btn btn-primary">验证并保存 GitCode</button>
         </div>
-      </div>
-      <div id="gcActionMsg" class="inline-alert info hidden"></div>
-      <div class="btn-group">
-        <button type="button" id="gcSaveLoginBtn" class="btn btn-primary">验证并保存 GitCode</button>
-        ${vncBtn}
-        <button type="button" id="gcCloseBtn" class="btn btn-ghost">关闭</button>
-      </div>
+      </section>
     `);
 
     const modalCard = $('modalBody').closest('.modal-card');
-    if (modalCard) modalCard.classList.add('modal-wide');
-    $('modalCloseBtn').addEventListener('click', () => modalCard && modalCard.classList.remove('modal-wide'), { once: true });
+    if (modalCard) modalCard.classList.add('gitcode-dialog');
+    $('modalCloseBtn').addEventListener('click', () => modalCard && modalCard.classList.remove('gitcode-dialog'), { once: true });
 
     const closeAll = () => {
-      if (modalCard) modalCard.classList.remove('modal-wide');
+      if (modalCard) modalCard.classList.remove('gitcode-dialog');
       closeModal();
     };
     $('gcCloseBtn').onclick = closeAll;
@@ -1241,7 +1377,10 @@
       if (!userNow) {
         try {
           const res = await api(`/api/accounts/gitcode/bindstate?id=${encodeURIComponent(acc.id)}`, { timeoutMs: 80000 });
-          if (requestVersion === bindRefreshVersion && $('gcBindBox')) box.innerHTML = renderBindBanner(res.state, res.msg, '', null);
+          if (requestVersion === bindRefreshVersion && $('gcBindBox')) {
+            box.innerHTML = renderBindBanner(res.state, res.msg, '', null);
+            bindSiteEvents();
+          }
         } finally {
           if (requestVersion === bindRefreshVersion) bindRefreshBusy = false;
           if (requestVersion === bindRefreshVersion && $('gcCheckBindBtn')) {
@@ -1357,6 +1496,66 @@
       }
     };
   }
+
+  // Account task selection; all automation decisions are enforced by the server.
+  const taskPolicy = {tab:'times', accountId:'', tasks:[], enabled:{}, loaded:false, busy:false, request:0, accountSig:'', saved:{}};
+  function setSchedulerTab(tab) {
+    taskPolicy.tab=tab;
+    document.querySelectorAll('[data-scheduler-tab]').forEach(b=>{const active=b.dataset.schedulerTab===tab;b.classList.toggle('active',active);b.setAttribute('aria-selected',String(active));});
+    $('schedulerTimesPanel').classList.toggle('hidden',tab!=='times');
+    $('schedulerTasksPanel').classList.toggle('hidden',tab!=='tasks');
+    if(tab==='tasks'){syncTaskPolicyAccounts();if(taskPolicy.accountId&&!taskPolicy.loaded&&!taskPolicy.busy)loadTaskPolicy();}
+  }
+  function syncTaskPolicyAccounts() {
+    const accounts=state.overview?.accounts||[];
+    const select=$('taskPolicyAccountSelect');if(!select)return;
+    const sig=JSON.stringify(accounts.map(a=>[a.id,a.remark,a.username]));
+    if(sig!==taskPolicy.accountSig){taskPolicy.accountSig=sig;select.innerHTML=accounts.length?accounts.map(a=>`<option value="${esc(a.id)}">${esc(a.remark||a.username||a.id)} · ${esc(a.id)}</option>`).join(''):'<option value="">暂无账号</option>';}
+    if(!accounts.some(a=>a.id===taskPolicy.accountId)){taskPolicy.accountId=accounts[0]?.id||'';taskPolicy.loaded=false;taskPolicy.request++;taskPolicy.busy=false;}
+    select.value=taskPolicy.accountId;
+    $('taskPolicyEmpty').classList.toggle('hidden',!!accounts.length);
+    $('taskPolicyEditor').classList.toggle('hidden',!accounts.length);
+    $('taskPolicySave').disabled=!taskPolicy.loaded||taskPolicy.busy;
+  }
+  function renderTaskPolicy() {
+    const groups=[['daily','每日任务'],['weekly','每周任务'],['monthly','每月任务']];
+    const count=taskPolicy.tasks.filter(t=>taskPolicy.enabled[t.key]).length;
+    $('taskPolicyCards').innerHTML=groups.map(([cycle,label])=>{const tasks=taskPolicy.tasks.filter(t=>t.cycle===cycle);const n=tasks.filter(t=>taskPolicy.enabled[t.key]).length;return `<div class="card task-policy-card"><div class="card-header"><div><h3>${label}</h3><p class="card-sub">${n} / ${tasks.length} 已开启</p></div></div>${tasks.map(t=>`<label class="task-policy-row"><span><strong>${esc(t.label)}</strong><small>${esc(t.mode)} · ${esc(t.reward)}</small></span><span class="switch-toggle"><input type="checkbox" data-task-key="${esc(t.key)}" ${taskPolicy.enabled[t.key]?'checked':''} ${taskPolicy.busy?'disabled':''}><span class="switch-slider"></span></span></label>`).join('')}</div>`}).join('');
+    $('taskPolicyEnabledSummary').textContent=`已开启 ${count} / ${taskPolicy.tasks.length} 项任务`;
+    $('taskPolicyEnabledDetail').textContent=groups.map(([c,l])=>`${l} ${taskPolicy.tasks.filter(t=>t.cycle===c&&taskPolicy.enabled[t.key]).length} 项`).join(' · ');
+    $('taskPolicyPresetLabel').textContent=(taskPolicy.loaded && JSON.stringify(taskPolicy.enabled)!==JSON.stringify(taskPolicy.saved)?'有未保存更改 · ':'')+(count===taskPolicy.tasks.length?'当前：全部开启':count===2&&taskPolicy.enabled.daily_login&&taskPolicy.enabled.codearts_daily_sign?'当前：仅签到':'当前：自定义配置');
+    $('taskPolicySave').disabled=!taskPolicy.loaded||taskPolicy.busy;
+    document.querySelectorAll('[data-task-key]').forEach(input=>input.onchange=()=>{taskPolicy.enabled[input.dataset.taskKey]=input.checked;renderTaskPolicy();});
+  }
+  async function loadTaskPolicy() {
+    if(!taskPolicy.accountId)return;
+    const id=taskPolicy.accountId,request=++taskPolicy.request;
+    taskPolicy.busy=true;taskPolicy.loaded=false;$('taskPolicySave').disabled=true;
+    const msg=$('taskPolicyMessage');msg.className='inline-alert info';msg.textContent='正在读取任务配置…';
+    try{const res=await api(`/api/accounts/task-policy?id=${encodeURIComponent(id)}`);if(request!==taskPolicy.request)return;if(res.error)throw Error(res.error);taskPolicy.tasks=res.tasks;taskPolicy.enabled={...res.enabled};taskPolicy.saved={...res.enabled};taskPolicy.loaded=true;msg.className='inline-alert info hidden';}
+    catch(e){if(request===taskPolicy.request){msg.className='inline-alert error';msg.textContent=e.message;}}
+    finally{if(request===taskPolicy.request){taskPolicy.busy=false;renderTaskPolicy();}}
+  }
+  document.querySelectorAll('[data-scheduler-tab]').forEach(b=>b.onclick=()=>setSchedulerTab(b.dataset.schedulerTab));
+  if ($('btnOpenTaskSelection')) $('btnOpenTaskSelection').addEventListener('click', () => setSchedulerTab('tasks'));
+  $('taskPolicyAccountSelect').onchange=()=>{taskPolicy.accountId=$('taskPolicyAccountSelect').value;taskPolicy.loaded=false;loadTaskPolicy();};
+  $('taskPolicyAddAccount').onclick=()=>{$('btnOpenAddAccount').click();};
+  $('taskPolicyReload').onclick=()=>loadTaskPolicy();
+  document.querySelectorAll('[data-task-policy-preset]').forEach(b=>b.onclick=()=>{
+    if(!taskPolicy.loaded||taskPolicy.busy)return;
+    const preset=b.dataset.taskPolicyPreset;
+    if(preset==='custom')return;
+    taskPolicy.tasks.forEach(t=>{taskPolicy.enabled[t.key]=preset==='all'?true:preset==='sign'?(t.key==='daily_login'||t.key==='codearts_daily_sign'):!t.gitcode;});renderTaskPolicy();
+  });
+  $('taskPolicySave').onclick=async()=>{
+    if(!taskPolicy.loaded||taskPolicy.busy)return;
+    const id=taskPolicy.accountId,request=++taskPolicy.request;
+    const enabled={...taskPolicy.enabled};taskPolicy.busy=true;renderTaskPolicy();
+    const msg=$('taskPolicyMessage');
+    try{const res=await api('/api/accounts/task-policy',{method:'POST',body:JSON.stringify({id,enabled})});if(res.error)throw Error(res.error);if(request!==taskPolicy.request)return;taskPolicy.saved={...enabled};msg.className='inline-alert ok';msg.textContent='任务配置已保存，后续执行按此配置生效。';state.sigs.pipe='';state.sigs.overPipe='';await refreshOverview();toast('任务配置已保存','ok');}
+    catch(e){if(request===taskPolicy.request){msg.className='inline-alert error';msg.textContent=e.message;}}
+    finally{if(request===taskPolicy.request){taskPolicy.busy=false;renderTaskPolicy();}}
+  };
 
   // ===== Unified Cruise Scheduler =====
   async function loadScheduler() {
@@ -1657,15 +1856,16 @@
       const serverchan = res.serverchan || {};
       const ev = res.events || {};
 
-      // Summary badge in left list header
-      const activeCount = Number(res.active_count || 0);
-      const sumBadge = $('pushActiveSummaryBadge');
-      if (sumBadge) {
-        sumBadge.textContent = activeCount > 0
-          ? `已启用 ${activeCount} / ${PUSH_CHANNELS.length} 个`
-          : `未启用 · 共 ${PUSH_CHANNELS.length} 个`;
-        sumBadge.className = 'badge ' + (activeCount > 0 ? 'badge-emerald' : 'badge-muted');
-      }
+      // One channel summary, independent of the selected form.
+      const activeNames = Array.isArray(res.active_channels) ? res.active_channels : [];
+      const activeCount = Number(res.active_count ?? activeNames.length);
+      $('pushActiveSummaryBadge').textContent = activeCount > 0 ? `已启用 ${activeCount} 个通道` : '尚未启用通道';
+      $('pushActiveChannels').replaceChildren(...activeNames.map((name) => {
+        const badge = document.createElement('span');
+        badge.className = 'badge badge-cyan';
+        badge.textContent = name;
+        return badge;
+      }));
 
       // Feishu
       $('feishuEnabledCheck').checked = !!feishu.enabled;
@@ -1993,32 +2193,89 @@
   $('btnClearServerchan').addEventListener('click', () => clearPushChannel('serverchan', 'clear_serverchan', 'Server酱'));
 
   // ===== Logs View =====
+  let loadedLogs = null;
   let lastFilteredLogs = [];
+  let logLoadInFlight = false;
+  let logLoadFailed = false;
+  const logKeywords = {
+    keepalive: /keepalive|保活|sso|自动登录|重登|巡检/i,
+    daily: /daily|weekly|monthly|aidev|star|step|codearts|码道|单步|定时|任务|日常|周常|月度|展览馆|鸿蒙|签到|补齐/i,
+    push: /推送|bark|pushplus|飞书|邮箱|smtp|钉钉|企业微信|telegram|serverchan|server酱/i,
+  };
+
+  function isLogIssue(entry) {
+    return entry.level === 'error' || entry.level === 'warn';
+  }
+
+  function renderFilteredLogs() {
+    const container = $('fullLogTerminal');
+    const count = $('logCountBadge');
+    if (loadedLogs === null) {
+      count.textContent = logLoadFailed ? '读取失败' : '正在读取日志…';
+      container.innerHTML = `<p class="comms-log-empty">${logLoadFailed ? '无法读取日志，请点击刷新。' : '正在读取日志…'}</p>`;
+      return;
+    }
+    const id = $('logsAccountStrip').value;
+    const accountPattern = id ? new RegExp(`(?:^|[^\\w@.+-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^\\w@.+-])`, 'i') : null;
+    const matches = loadedLogs.filter((e) => !accountPattern || accountPattern.test(e.message || e.raw || ''));
+    const issues = matches.filter(isLogIssue);
+    const badge = $('logErrorCountBadge');
+    badge.textContent = String(issues.length);
+    badge.classList.toggle('hidden', !issues.length);
+
+    const latestIssue = issues[issues.length - 1];
+    $('logLatestIssue').classList.toggle('hidden', !latestIssue || state.logFilter === 'error');
+    if (latestIssue) {
+      setTextIfChanged($('logLatestIssueTime'), latestIssue.time || '');
+      setTextIfChanged($('logLatestIssueMessage'), latestIssue.message || latestIssue.raw || '');
+    }
+
+    const search = state.logSearch.toLowerCase();
+    lastFilteredLogs = matches.filter((e) => {
+      const tag = normalizeLogTag(e.tag);
+      const text = `${e.tag || ''} ${tag.label} ${e.message || e.raw || ''}`;
+      if (state.logFilter === 'error' && !isLogIssue(e)) return false;
+      if (state.logFilter !== 'all' && state.logFilter !== 'error' && !logKeywords[state.logFilter]?.test(text)) return false;
+      return !search || `${e.time || ''} ${text}`.toLowerCase().includes(search);
+    });
+    const visible = lastFilteredLogs.slice(-250);
+    setTextIfChanged(count, `显示 ${visible.length} / ${lastFilteredLogs.length} 条${logLoadFailed ? ' · 刷新失败，仍显示上次结果' : ''}`);
+    $('btnExportLogs').disabled = !lastFilteredLogs.length;
+    const sig = JSON.stringify(visible);
+    if (state.sigs.fullLogs === sig) return;
+    state.sigs.fullLogs = sig;
+    const scrollTop = container.scrollTop;
+    container.innerHTML = visible.map((e) => {
+      const tag = normalizeLogTag(e.tag);
+      const rawMsg = String(e.message || e.raw || '');
+      let level = ['warn', 'error', 'ok'].includes(e.level) ? e.level : 'info';
+      if (level === 'info') {
+        if (/失败|错误|异常|未完成|超时|掉线|失效|拒绝/.test(rawMsg)) level = 'error';
+        else if (/跳过|已关闭|尚未启用|暂停/.test(rawMsg)) level = 'warn';
+        else if (/已完成|成功|已领取|已保存|正常/.test(rawMsg)) level = 'ok';
+      }
+      return `<div class="comms-log-row"><time class="comms-log-time">${esc(e.time || '—')}</time><span class="log-tag ${tag.cls}">${esc(tag.label)}</span><span class="comms-log-message log-${level}">${esc(e.message || e.raw || '')}</span></div>`;
+    }).join('') || `<p class="comms-log-empty">${loadedLogs.length ? '没有符合筛选条件的日志。' : '暂无日志。'}</p>`;
+    container.scrollTop = state.logAutoScroll ? container.scrollHeight : scrollTop;
+  }
+
   async function loadFullLogs() {
+    if (logLoadInFlight) return;
+    logLoadInFlight = true;
+    $('btnRefreshLogs').disabled = true;
     try {
       const res = await api('/api/logs?name=service.log');
-      const all = res.entries || [];
-      const errCount = all.filter((e) => e.level === 'error' || e.level === 'warn').length;
-      if ($('logErrorCountBadge')) {
-        $('logErrorCountBadge').textContent = String(errCount);
-        $('logErrorCountBadge').classList.toggle('hidden', errCount === 0);
-      }
-      const entries = all.filter((e) => {
-        const tagInfo = normalizeLogTag(e.tag);
-        const txt = ((e.tag || '') + ' ' + tagInfo.label + ' ' + (e.message || '')).toLowerCase();
-        if (state.logFilter === 'keepalive' && !txt.includes('keepalive') && !txt.includes('保活') && !txt.includes('sso') && !txt.includes('自动登录') && !txt.includes('重登') && !txt.includes('巡检')) return false;
-        if (state.logFilter === 'daily' && !txt.includes('daily') && !txt.includes('weekly') && !txt.includes('monthly') && !txt.includes('aidev') && !txt.includes('star') && !txt.includes('step') && !txt.includes('单步') && !txt.includes('定时') && !txt.includes('任务') && !txt.includes('日常') && !txt.includes('周常') && !txt.includes('月度') && !txt.includes('展览馆') && !txt.includes('鸿蒙') && !txt.includes('签到') && !txt.includes('补齐')) return false;
-        if (state.logFilter === 'push' && !txt.includes('推送') && !txt.includes('bark') && !txt.includes('pushplus') && !txt.includes('飞书') && !txt.includes('邮箱') && !txt.includes('smtp') && !txt.includes('钉钉') && !txt.includes('企业微信') && !txt.includes('telegram') && !txt.includes('serverchan') && !txt.includes('server酱')) return false;
-        if (state.logFilter === 'error' && e.level !== 'error' && e.level !== 'warn') return false;
-        if (state.logSearch && !txt.includes(state.logSearch.toLowerCase())) return false;
-        return true;
-      });
-      lastFilteredLogs = entries;
-      if ($('logCountBadge')) {
-        $('logCountBadge').textContent = `显示 ${Math.min(entries.length, 250)} / ${entries.length} 条`;
-      }
-      renderLogTerminal($('fullLogTerminal'), entries, 'fullLogs');
-    } catch {}
+      // The backend may still supply its in-memory ring if the file is absent.
+      if (!Array.isArray(res.entries)) throw new Error('读取日志失败');
+      loadedLogs = res.entries;
+      logLoadFailed = false;
+    } catch {
+      logLoadFailed = true;
+    } finally {
+      logLoadInFlight = false;
+      $('btnRefreshLogs').disabled = false;
+      renderFilteredLogs();
+    }
   }
 
   if ($('btnExportLogs')) {
@@ -2035,28 +2292,32 @@
     });
   }
 
-  document.querySelectorAll('#logFilterChips .chip').forEach((ch) => {
-    ch.addEventListener('click', () => {
-      document.querySelectorAll('#logFilterChips .chip').forEach((x) => x.classList.remove('active'));
-      ch.classList.add('active');
-      state.logFilter = ch.dataset.level;
-      state.sigs.fullLogs = '';
-      loadFullLogs();
+  function setLogFilter(level) {
+    state.logFilter = level;
+    document.querySelectorAll('#logFilterChips .chip').forEach((chip) => {
+      const active = chip.dataset.level === level;
+      chip.classList.toggle('active', active);
+      chip.setAttribute('aria-pressed', String(active));
     });
+    renderFilteredLogs();
+  }
+
+  document.querySelectorAll('#logFilterChips .chip').forEach((chip) => {
+    chip.addEventListener('click', () => setLogFilter(chip.dataset.level));
   });
+  $('btnShowLogIssues').addEventListener('click', () => setLogFilter('error'));
+  $('logsAccountStrip').addEventListener('change', renderFilteredLogs);
   $('logSearchInput').addEventListener('input', () => {
     state.logSearch = $('logSearchInput').value.trim();
-    state.sigs.fullLogs = '';
-    loadFullLogs();
+    renderFilteredLogs();
   });
   $('btnToggleLogScroll').addEventListener('click', () => {
     state.logAutoScroll = !state.logAutoScroll;
-    $('btnToggleLogScroll').textContent = `自动滚动：${state.logAutoScroll ? '开' : '关'}`;
+    $('btnToggleLogScroll').textContent = `跟随最新：${state.logAutoScroll ? '开' : '关'}`;
+    $('btnToggleLogScroll').setAttribute('aria-pressed', String(state.logAutoScroll));
+    if (state.logAutoScroll) $('fullLogTerminal').scrollTop = $('fullLogTerminal').scrollHeight;
   });
-  $('btnRefreshLogs').addEventListener('click', () => {
-    state.sigs.fullLogs = '';
-    loadFullLogs();
-  });
+  $('btnRefreshLogs').addEventListener('click', loadFullLogs);
 
   initAuth();
 })();

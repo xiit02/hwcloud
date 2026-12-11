@@ -38,6 +38,20 @@ function fixture({ saved = true, user = 'saved-user', apiSave, delayInitial = fa
 }
 (async()=>{
   {
+    const {context}=fixture();
+    const unbound=context.renderBindBanner('unbound','','',null);
+    assert.equal((unbound.match(/data-site-bind=/g)||[]).length,3,'unbound state must expose all three existing OAuth actions');
+    assert.equal((unbound.match(/>未绑定</g)||[]).length,3);
+    const unknown=context.renderBindBanner('info','','',null);
+    assert.equal((unknown.match(/>待核对</g)||[]).length,3,'unknown state must not claim a confirmed binding result');
+    assert(!unknown.includes('data-site-bind='));
+    const mixed=context.renderBindBanner('partial','','',{hoh_bound:true,hoh_user:'<unsafe>',aidev_bound:false,harmony_err:'<error>'});
+    assert.match(mixed,/已绑定 · &lt;unsafe&gt;/);
+    assert.match(mixed,/data-site-bind="aidev-bind"/);
+    assert.match(mixed,/data-site-retry/);
+    assert(!mixed.includes('<unsafe>'));
+  }
+  {
     const f=fixture({apiSave:()=>({error:'用户名或密码错误'})});await tick();f.calls.length=0;f.toasts.length=0;
     const green=f.nodes.gcBindBox.innerHTML;
     f.nodes.gcPassInput.value='mock-invalid-input';
@@ -95,5 +109,5 @@ function fixture({ saved = true, user = 'saved-user', apiSave, delayInitial = fa
     f.pending.forEach(resolve=>resolve());await tick();
     assert.equal(f.nodes.gcBindBox.innerHTML,refreshed,'stale refresh must not replace verified credential state');
   }
-  console.log('PASS: 9 GitCode UI scenarios; verified save only, no second login run, failures stay errors, binding relationship preserved, OAuth conditional verification, stale refresh isolation.');
+  console.log('PASS: 10 GitCode UI scenarios; three-site states, verified save only, no second login run, failures stay errors, binding relationship preserved, OAuth conditional verification, stale refresh isolation.');
 })().catch(e=>{console.error(e);process.exitCode=1});

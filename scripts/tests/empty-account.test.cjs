@@ -2,7 +2,7 @@ const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
 const path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../../internal/web/static/app.js'),'utf8');
 const start=source.indexOf('  async function runAccountTask(');
-const end=source.indexOf("  $('btnTriggerKeepalive')",start);
+const end=source.indexOf("  $('btnRunAllDaily')",start);
 assert(start>=0&&end>start);
 async function check(overview,expectedCalls,expectedMessage){
  const calls=[],toasts=[];

@@ -1,9 +1,6 @@
 package web
 
-import (
-	"fmt"
-	"testing"
-)
+import "testing"
 
 // TestSummarizeStepsManual 验证「待人工」不被算成失败。
 func TestSummarizeStepsManual(t *testing.T) {
@@ -15,7 +12,6 @@ func TestSummarizeStepsManual(t *testing.T) {
 			"detail": map[string]any{"need_manual": true}},
 	}
 	res := summarizeSteps("周常", steps)
-	fmt.Printf("RESULT=%v\n", res)
 	if ok, _ := res["ok"].(bool); !ok {
 		t.Fatalf("待人工不应算失败，得到 ok=false: %v", res["msg"])
 	}

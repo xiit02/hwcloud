@@ -42,6 +42,8 @@ const (
 	lrDefaultSize  = 0x00000040
 	swShowNormal   = 1
 
+	dpiAwarenessContextPerMonitorAwareV2 = ^uintptr(3)
+
 	cmdTitle     = 1000
 	cmdOpenUI    = 1001
 	cmdKeepAlive = 1002
@@ -69,6 +71,7 @@ var (
 	procAppendMenuW           = modUser32.NewProc("AppendMenuW")
 	procTrackPopupMenu        = modUser32.NewProc("TrackPopupMenu")
 	procSetForegroundWindow   = modUser32.NewProc("SetForegroundWindow")
+	procSetThreadDpiContext   = modUser32.NewProc("SetThreadDpiAwarenessContext")
 	procGetCursorPos          = modUser32.NewProc("GetCursorPos")
 	procLoadImageW            = modUser32.NewProc("LoadImageW")
 	procDestroyIcon           = modUser32.NewProc("DestroyIcon")
@@ -146,6 +149,13 @@ type Controller struct {
 func Run(cfg Config) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+
+	if err := procSetThreadDpiContext.Find(); err == nil {
+		previous, _, _ := procSetThreadDpiContext.Call(dpiAwarenessContextPerMonitorAwareV2)
+		if previous != 0 {
+			defer procSetThreadDpiContext.Call(previous)
+		}
+	}
 
 	c := &Controller{
 		cfg:   cfg,

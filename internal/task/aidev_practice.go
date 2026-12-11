@@ -101,7 +101,9 @@ func (c *aidevClient) pickAidevPracticeCase() (string, string) {
 				}
 			}
 			for _, it := range resp.Data.Items {
-				if it.ID != "" { return it.ID, it.Title }
+				if it.ID != "" {
+					return it.ID, it.Title
+				}
 			}
 		}
 	}
@@ -110,48 +112,83 @@ func (c *aidevClient) pickAidevPracticeCase() (string, string) {
 
 func isAidevDailyCaseDone() bool {
 	gs, err := huawei.NewGrowSession()
-	if err != nil { return false }
-	tasks, err := gs.Tasks()
-	if err != nil { return false }
-	for _, t := range tasks {
-		if t.TaskTag == huawei.TagAIDevDailyCaseView && t.Finished() { return true }
+	if err != nil {
+		fmt.Printf("[aidev-case] 状态复核请求失败：%v\n", err)
+		return false
 	}
-	return false
+	tasks, err := gs.TasksAt(huawei.GrowAPIBase)
+	if err != nil {
+		fmt.Printf("[aidev-case] 状态复核请求失败：%v\n", err)
+		return false
+	}
+	done, checkErr := aidevCaseCompleted(tasks)
+	if checkErr != nil {
+		fmt.Printf("[aidev-case] 状态复核：%v\n", checkErr)
+	}
+	return done
 }
 
 func RunAidevCaseView(sess *huawei.Session, headless bool, maxSeconds int) (map[string]any, error) {
 	c, err := newAidevClient(sess)
-	if err != nil { return nil, err }
-	if maxSeconds <= 0 { maxSeconds = 60 }
+	if err != nil {
+		return nil, err
+	}
+	if maxSeconds <= 0 {
+		maxSeconds = 60
+	}
 	if isAidevDailyCaseDone() {
 		return map[string]any{"task_key": aidevDailyCaseView, "already": true, "done": true, "msg": "今日已完成"}, nil
 	}
 	caseID, caseTitle := c.pickAidevPracticeCase()
 	detailURL := fmt.Sprintf("%s/practices/%s", aidevBase, caseID)
 	fmt.Printf("[aidev-case] 选定可实操案例: %s (%s)\n", caseTitle, detailURL)
-	if err := browser.EnsureDriver(); err != nil { return nil, err }
+	if err := browser.EnsureDriver(); err != nil {
+		return nil, err
+	}
 	pw, err := playwright.Run()
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer pw.Stop()
 	br, ctx, err := browser.NewHuaweiContext(pw, headless)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer br.Close()
 	defer ctx.Close()
 	page, err := ctx.NewPage()
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 
 	var mu sync.Mutex
 	euiOK, detailStatus, startsStatus, practiceStartStatus := false, 0, 0, 0
-	page.OnResponse(func(resp playwright.Response) {
+	analyticsAccepted := false
+	ctx.OnResponse(func(resp playwright.Response) {
 		u, st := resp.URL(), resp.Status()
+		kind := aidevCaseResponseKind(u, resp.Request().Method(), caseID)
+		accepted := false
+		if kind == "analytics" {
+			var payload struct {
+				PracticeID string `json:"practice_id"`
+			}
+			if resp.Request().PostDataJSON(&payload) != nil || payload.PracticeID != caseID {
+				return
+			}
+			body, err := resp.Body()
+			accepted = err == nil && aidevAcceptedResponse(st, body)
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
 		case strings.Contains(u, "/api/v1/auth/huawei/eui-session"):
-			if st >= 200 && st < 300 { euiOK = true }
-		case strings.Contains(u, "/api/v1/analytics/practice-starts"):
+			if st >= 200 && st < 300 {
+				euiOK = true
+			}
+		case aidevCaseResponseKind(u, resp.Request().Method(), caseID) == "analytics":
 			startsStatus = st
-		case strings.Contains(u, "/api/v1/practices/") && strings.HasSuffix(u, "/start"):
+			analyticsAccepted = accepted
+		case aidevCaseResponseKind(u, resp.Request().Method(), caseID) == "start":
 			practiceStartStatus = st
 		case strings.Contains(u, "/api/v1/practices/"+caseID):
 			detailStatus = st
@@ -198,129 +235,104 @@ func RunAidevCaseView(sess *huawei.Session, headless bool, maxSeconds int) (map[
 	}
 	_ = page.BringToFront()
 	dwell := 35
-	if maxSeconds > 0 && maxSeconds < dwell { dwell = maxSeconds }
+	if maxSeconds > 0 && maxSeconds < dwell {
+		dwell = maxSeconds
+	}
 	fmt.Printf("[aidev-case] 浏览案例详情页 %d 秒（需满 30 秒）...\n", dwell)
 	for elapsed := 0; elapsed < dwell; elapsed += 5 {
 		step := 5
-		if elapsed+step > dwell { step = dwell - elapsed }
+		if elapsed+step > dwell {
+			step = dwell - elapsed
+		}
 		_, _ = page.Evaluate(`(y) => { try { window.scrollBy(0, y); } catch(e) {} }`, 180)
 		time.Sleep(time.Duration(step) * time.Second)
 	}
 	_, _ = page.Evaluate(`() => { try { window.scrollTo(0, 0); } catch(e) {} }`)
 	page.WaitForTimeout(1000)
 
-	// 若页面初始化时 eui-session 遭遇 504，在点击前补刷一次会话
-	mu.Lock()
-	needEui := !euiOK
-	mu.Unlock()
-	if needEui {
-		for retry := 0; retry < 2; retry++ {
-			_, _ = page.Evaluate(`async () => { try { await fetch('/api/v1/auth/huawei/eui-session', {method:'POST', credentials:'include', headers:{'Content-Type':'application/json'}, body:'{}'}); } catch(e) {} }`)
-			time.Sleep(3 * time.Second)
-			mu.Lock()
-			okNow := euiOK
-			mu.Unlock()
-			if okNow {
-				break
-			}
+	// Bootstrap through the actual application module so its analytics token gate
+	// sees the session; raw fetch(eui-session) never updated the page token.
+	var sessionReady bool
+	var sessionReason string
+	for retry := 0; retry < 2; retry++ {
+		v, serr := page.Evaluate(aidevEnsurePageSessionJS)
+		if serr != nil {
+			sessionReason = serr.Error()
+		} else if m, ok := v.(map[string]any); ok {
+			sessionReady, _ = m["ok"].(bool)
+			sessionReason, _ = m["reason"].(string)
 		}
+		if sessionReady {
+			break
+		}
+		page.WaitForTimeout(1500)
+	}
+	if !sessionReady {
+		return map[string]any{"task_key": aidevDailyCaseView, "done": false, "clicked": false,
+			"msg": "AI 云原生页面登录未就绪，未启动实践：" + sessionReason}, nil
 	}
 
 	clickStartBtn := func() (bool, string) {
-		res, _ := page.Evaluate(`() => {
-			const targets = ['开始实践', '继续实践'];
-			const areas = [...document.querySelectorAll('.action-bar button, main button'), ...document.querySelectorAll('button')];
-			for (const btn of areas) {
-				const t = (btn.innerText || '').trim();
-				if (targets.some(k => t === k || t.includes(k))) {
-					const rect = btn.getBoundingClientRect();
-					if (rect.width > 40 && rect.height > 20 && !btn.disabled) {
-						btn.scrollIntoView({block: 'center'});
-						btn.click();
-						return {clicked: true, text: t};
+		for _, text := range []string{"开始实践", "继续实践"} {
+			buttons := page.GetByRole("button", playwright.PageGetByRoleOptions{Name: text, Exact: playwright.Bool(true)})
+			n, _ := buttons.Count()
+			for i := 0; i < n; i++ {
+				btn := buttons.Nth(i)
+				visible, _ := btn.IsVisible()
+				enabled, _ := btn.IsEnabled()
+				if visible && enabled {
+					if err := btn.Click(playwright.LocatorClickOptions{Timeout: playwright.Float(8000)}); err == nil {
+						return true, text
 					}
 				}
-			}
-			return {clicked: false, text: ''};
-		}`)
-		if m, ok := res.(map[string]any); ok {
-			if b, _ := m["clicked"].(bool); b {
-				txt, _ := m["text"].(string)
-				return true, txt
 			}
 		}
 		return false, ""
 	}
 
-	// aidevbp 上游偶发 504 Gateway Timeout：若 /start 或 /practice-starts 非 2xx，最多重试点击 4 次
-	clicked, clickedText := false, ""
-	for attempt := 1; attempt <= 4; attempt++ {
+	// One real interaction only. A successful /start is not permission to
+	// repeatedly launch the same practice while waiting for analytics.
+	clicked, clickedText := clickStartBtn()
+	if !clicked {
+		return map[string]any{"task_key": aidevDailyCaseView, "done": false, "clicked": false, "case_id": caseID, "msg": "未找到可点击的【开始实践】按钮"}, nil
+	}
+	fmt.Printf("[aidev-case] 已点击【%s】，等待官网记账上报…\n", clickedText)
+	for i := 0; i < 45; i++ {
 		mu.Lock()
-		if attempt > 1 {
-			if startsStatus < 200 || startsStatus >= 300 {
-				startsStatus = 0
-			}
-			if practiceStartStatus < 200 || practiceStartStatus >= 300 {
-				practiceStartStatus = 0
-			}
-		}
+		status, accepted := startsStatus, analyticsAccepted
 		mu.Unlock()
-
-		cOK, cTxt := clickStartBtn()
-		if !cOK {
-			if attempt == 1 {
-				return map[string]any{"task_key": aidevDailyCaseView, "done": false, "clicked": false, "case_id": caseID, "msg": "未找到【开始实践】按钮"}, nil
-			}
+		if accepted || status != 0 {
 			break
 		}
-		clicked, clickedText = true, cTxt
-		fmt.Printf("[aidev-case] 第 %d 次点击按钮: 【%s】\n", attempt, clickedText)
-
-		for i := 0; i < 12; i++ {
-			mu.Lock()
-			s1, s2 := startsStatus, practiceStartStatus
-			mu.Unlock()
-			if s1 >= 200 && s1 < 300 && s2 >= 200 && s2 < 300 {
-				break
-			}
-			// 两个请求都已明确返回（含 504），不必干等 12 秒，直接进入下一轮重试
-			if s1 != 0 && s2 != 0 {
-				break
-			}
-			time.Sleep(1 * time.Second)
-		}
-
-		mu.Lock()
-		s1, s2 := startsStatus, practiceStartStatus
-		mu.Unlock()
-		if (s1 >= 200 && s1 < 300 && s2 >= 200 && s2 < 300) || isAidevDailyCaseDone() {
-			break
-		}
-		if attempt < 4 {
-			fmt.Printf("[aidev-case] 上报未达 2xx（start=HTTP %d, practice-starts=HTTP %d），5 秒后重试…\n", s2, s1)
-			time.Sleep(5 * time.Second)
-		}
+		time.Sleep(time.Second)
 	}
 
-	mu.Lock(); finalEui, finalStarts, finalStart := euiOK, startsStatus, practiceStartStatus; mu.Unlock()
+	mu.Lock()
+	finalEui, finalStarts, finalStart := euiOK, startsStatus, practiceStartStatus
+	mu.Unlock()
 	fmt.Printf("[aidev-case] 上报状态: eui=%v practice-starts=HTTP %d start=HTTP %d\n", finalEui, finalStarts, finalStart)
 
 	verified := false
 	for i := 0; i < 3; i++ {
-		if isAidevDailyCaseDone() { verified = true; break }
+		if isAidevDailyCaseDone() {
+			verified = true
+			break
+		}
 		time.Sleep(3 * time.Second)
 	}
-	bothOK := finalStarts >= 200 && finalStarts < 300 && finalStart >= 200 && finalStart < 300
-	done := verified || bothOK
-	msg := fmt.Sprintf("AI 云原生平台接口异常（start=HTTP %d, practice-starts=HTTP %d），未确认记账，请稍后重试", finalStart, finalStarts)
+	mu.Lock()
+	reportAccepted := analyticsAccepted
+	mu.Unlock()
+	done := verified
+	msg := fmt.Sprintf("AI 云原生记账未确认（启动：%s，上报：%s）", aidevHTTPLabel(finalStart), aidevHTTPLabel(finalStarts))
 	if verified {
 		msg = "华为云成长中心已确认完成 (+30)"
 		fmt.Println("[aidev-case] ✓ 华为云成长中心已确认完成 (+30 积分)")
-	} else if bothOK {
+	} else if reportAccepted {
 		msg = "已浏览 35 秒并点击【开始实践】上报成功（等待成长中心同步）"
 	}
 	return map[string]any{
-		"task_key": aidevDailyCaseView, "done": done, "verified": verified, "pending_sync": bothOK && !verified,
+		"task_key": aidevDailyCaseView, "done": done, "verified": verified, "pending_sync": reportAccepted && !verified,
 		"clicked": clicked, "button": clickedText, "case_id": caseID,
 		"case_title": caseTitle, "practice_starts_http": finalStarts,
 		"practice_start_http": finalStart, "msg": msg,

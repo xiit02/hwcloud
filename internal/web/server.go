@@ -263,6 +263,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/accounts/camoufox/login", guard(s.handleCamoufoxLogin))
 	mux.HandleFunc("/api/accounts/camoufox/logout", guard(s.handleCamoufoxLogout))
 	mux.HandleFunc("/api/accounts/gitcode", guard(s.handleGitCodeCreds))
+	mux.HandleFunc("/api/accounts/task-policy", guard(s.handleTaskPolicy))
 	mux.HandleFunc("/api/accounts/gitcode/bindstate", guard(s.handleGitCodeBindState))
 	mux.HandleFunc("/api/accounts/run", guard(s.handleRunTask))
 	mux.HandleFunc("/api/vnc", guard(s.handleVNCInfo))
@@ -1543,6 +1544,8 @@ func taskLabel(name string) string {
 	switch name {
 	case "sign":
 		return "签到"
+	case "codearts_sign":
+		return "码道签到"
 	case "devspace":
 		return "DevSpace"
 	case "lab":
@@ -1606,6 +1609,9 @@ func taskLabel(name string) string {
 // 同一账号同一任务不允许并发：重复点击会返回「已在执行中」，
 // 避免用户连点两下同时开两个浏览器把登录态互相踢掉。
 func (s *Server) startJob(id, name string) (*jobState, error) {
+	if tag := taskTagForAction(name); tag != "" && !s.taskAllowed(id, tag) {
+		return nil, fmt.Errorf("该任务已关闭，请先在任务选择中开启")
+	}
 	s.jobMu.Lock()
 	for _, j := range s.jobs {
 		if j.Account == id && j.Name == name && j.Running {
@@ -1660,6 +1666,13 @@ func (s *Server) startJob(id, name string) (*jobState, error) {
 				}
 			}()
 
+			if s.cycleDisabled(id, name) {
+				res = disabledTaskResult(taskLabel(name))
+				if name == "daily" {
+					s.runPeriodicCatchup(id)
+				}
+				return
+			}
 			// 会话检查必须在 withAccount 之外做（avoid lock re-entry）
 			if ok, msg := s.ensureAlive(id, "执行「"+taskLabel(name)+"」时发现离线"); !ok {
 				svcLog("[任务] %s 会话不可用：%s", id, msg)
@@ -2141,6 +2154,19 @@ func (s *Server) accountBatchDone(acctID, name string) (bool, int, int, error) {
 		return false, 0, 0, nil // 保活没有「完成」概念
 	}
 
+	selected := make([]string, 0, len(mustDo))
+	for _, tag := range mustDo {
+		if s.taskAllowed(acctID, tag) {
+			selected = append(selected, tag)
+		}
+	}
+	mustDo = selected
+	if name == "daily" && s.taskAllowed(acctID, task.CodeArtsDailySign) {
+		return false, 0, len(mustDo) + 1, nil
+	}
+	if len(mustDo) == 0 {
+		return true, 0, 0, nil
+	}
 	type queryResult struct {
 		done map[string]bool
 		err  error
@@ -2286,6 +2312,12 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 					}
 				}()
 
+				if s.cycleDisabled(acc.ID, name) {
+					skipped = true
+					ar.OK = true
+					ar.Msg = "本周期任务全部已关闭，跳过"
+					return
+				}
 				if ok, msg := s.ensureAlive(acc.ID, "批量「"+taskLabel(name)+"」时发现离线"); !ok {
 					aliveOK = false
 					ar.OK = false
@@ -2601,6 +2633,10 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"error": "账号不存在"})
 		return
 	}
+	if tag := taskTagForAction(name); tag != "" && !acc.TaskEnabled(tag) {
+		writeJSON(w, map[string]any{"error": "该任务已关闭，请先在任务选择中开启"})
+		return
+	}
 
 	startAt := time.Now()
 	svcLog("[run] %s 请求「%s」", id, taskLabel(name))
@@ -2818,6 +2854,13 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if name == "beans" {
+			if acc.TaskEnabled(task.CodeArtsDailySign) {
+				if sess, err := huawei.NewForAccount(stateDir); err == nil {
+					if _, err := task.RefreshCodeArtsBalance(sess); err != nil {
+						svcLog("[码道] 余额暂未更新：%v", err)
+					}
+				}
+			}
 			// 2026-11-23：用户点「积分」是**显式操作**，此刻现查新站并写缓存。
 			// 用账号目录构造会话（不碰进程级全局 accountID，见 tasks 分支说明）。
 			// 查询失败时回读缓存：缓存有值就显示缓存值并标 stale，
@@ -2927,6 +2970,17 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 				return map[string]any{"error": err.Error()}
 			}
 			res["already_signed"] = res["already"] == true || res["signed"] == true
+			return res
+
+		case "codearts_sign":
+			sess, err := huawei.New("")
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
+			res, err := task.RunCodeArtsSign(sess)
+			if err != nil {
+				return map[string]any{"error": err.Error()}
+			}
 			return res
 
 		case "devspace":
@@ -4374,6 +4428,9 @@ func (s *Server) ensureAlive(id, reason string) (bool, string) {
 }
 
 func (s *Server) runMonthlyGallery() map[string]any {
+	if !s.taskAllowed(config.AccountID(), huawei.TagPublishGallery) {
+		return disabledTaskResult("展览馆发布")
+	}
 	r, err := task.RunGalleryPublish(task.GalleryOptions{})
 	if err != nil {
 		return map[string]any{
@@ -4397,9 +4454,15 @@ func (s *Server) recordCycleSuccess(id, name string) {
 	now := time.Now()
 	switch name {
 	case "weekly":
+		if !s.allCycleTasksEnabled(id, "weekly") {
+			return
+		}
 		g.WeeklyAttemptDay = now.Format("2006-01-02")
 		g.WeeklyDoneISOWeek = isoWeekKey(now)
 	case "monthly", "gallery-publish":
+		if !s.taskAllowed(id, huawei.TagPublishGallery) {
+			return
+		}
 		g.MonthlyAttemptDay = now.Format("2006-01-02")
 		g.MonthlySubmittedMonth = now.Format("2006-01")
 	default:
@@ -4419,6 +4482,8 @@ func (s *Server) runPeriodicCatchup(accID string) catchupOutcome {
 	out := catchupOutcome{OK: true}
 	runWeekly := s.schedulerV2 == nil || s.schedulerV2.IsAutoSyncWeekly()
 	runMonthly := s.schedulerV2 == nil || s.schedulerV2.IsAutoSyncMonthly()
+	runWeekly = runWeekly && !s.cycleDisabled(accID, "weekly")
+	runMonthly = runMonthly && !s.cycleDisabled(accID, "monthly")
 	if !runWeekly && !runMonthly {
 		return out
 	}
@@ -4447,7 +4512,9 @@ func (s *Server) runPeriodicCatchup(accID string) catchupOutcome {
 			msg, _ := res["msg"].(string)
 			ok, _ := res["ok"].(bool)
 			if ok {
-				guard.WeeklyDoneISOWeek = isoWeekKey(now)
+				if s.allCycleTasksEnabled(accID, "weekly") {
+					guard.WeeklyDoneISOWeek = isoWeekKey(now)
+				}
 				_ = saveCycleGuard(guardPath, guard)
 				svcLog("[周常] %s 顺带补齐完成：%s", accID, msg)
 				out.Steps = append(out.Steps, "✓ 周常补齐："+msg)
@@ -4649,6 +4716,11 @@ func RunBatchForCLI(name string) (result map[string]any) {
 				}
 			}()
 
+			if s.cycleDisabled(acc.ID, name) {
+				ar.OK = true
+				ar.Msg = "本周期任务全部已关闭，跳过"
+				return
+			}
 			// 会话检查必须在预检之前：预检要用 cookie 调接口，
 			// 会话过期会直接 403（同 startBatchJob 的说明）。
 			if ok, msg := s.ensureAlive(acc.ID, "批量「"+taskLabel(name)+"」时发现离线"); !ok {
@@ -4832,8 +4904,10 @@ func formatStarFailureReason(res map[string]any) string {
 }
 
 func (s *Server) runDaily() map[string]any {
+	if s.cycleDisabled(config.AccountID(), "daily") {
+		return disabledTaskResult("每日任务")
+	}
 	steps := []map[string]any{}
-	dStart := time.Now()
 	acctID := config.AccountID()
 
 	// 注意：不要在这里调 ensureAlive/autoLogin。
@@ -4843,10 +4917,10 @@ func (s *Server) runDaily() map[string]any {
 	growState := loadGrowState()
 	needBlog := false
 	if growState.OK {
-		dailyTotal := len(huawei.GrowTags["daily"])
+		dailyTotal := len(s.selectedTags(acctID, "daily"))
 		dailyDone := 0
 		var pendingNames []string
-		for _, tag := range huawei.GrowTags["daily"] {
+		for _, tag := range s.selectedTags(acctID, "daily") {
 			if growState.growDone(tag) {
 				dailyDone++
 			} else {
@@ -4870,9 +4944,12 @@ func (s *Server) runDaily() map[string]any {
 		svcLog("[日常] %s 成长中心进度查询失败（%s），将逐项检查执行", acctID, growState.Err)
 	}
 
-	totalSteps := 5
-	if needBlog {
-		totalSteps = 6
+	totalSteps := len(s.selectedTags(acctID, "daily"))
+	if s.taskAllowed(acctID, task.CodeArtsDailySign) {
+		totalSteps++
+	}
+	if needBlog && s.legacyTasksAllowed(acctID) {
+		totalSteps++
 	}
 	stepNo := 0
 	nextStep := func() int {
@@ -4880,6 +4957,10 @@ func (s *Server) runDaily() map[string]any {
 		return stepNo
 	}
 	skipIfDone := func(idx int, stepName, displayName, tag string) bool {
+		if s.skipDisabledStep(&steps, tag, stepName) {
+			stepNo--
+			return true
+		}
 		if growState.OK && growState.growDone(tag) {
 			svcLog("[日常] [%d/%d] %s：今日已完成，跳过", idx, totalSteps, displayName)
 			steps = append(steps, map[string]any{"name": stepName, "ok": true, "msg": "今日已完成，跳过"})
@@ -4889,7 +4970,7 @@ func (s *Server) runDaily() map[string]any {
 	}
 
 	// 1. 每日签到
-	{
+	if !s.skipDisabledStep(&steps, huawei.TagDailyLogin, "签到") {
 		idx := nextStep()
 		t0 := time.Now()
 		svcLog("[日常] [%d/%d] 每日签到…", idx, totalSteps)
@@ -4926,7 +5007,7 @@ func (s *Server) runDaily() map[string]any {
 	}
 
 	// 可选：发文章（仅当任务清单中明确存在发文章任务时才执行）
-	if needBlog {
+	if needBlog && s.legacyTasksAllowed(acctID) {
 		idx := nextStep()
 		t0 := time.Now()
 		svcLog("[日常] [%d/%d] 发布博客文章（浏览器）…", idx, totalSteps)
@@ -5032,6 +5113,10 @@ func (s *Server) runDaily() map[string]any {
 			} else if done, _ := res["done"].(bool); done || res["already"] == true {
 				svcLog("[日常]   ✓ AI 云原生浏览案例：已完成 +30（%s）", time.Since(t0).Round(time.Second))
 				steps = append(steps, map[string]any{"name": "AI云原生浏览案例", "ok": true, "msg": "已完成 +30", "detail": res})
+			} else if boolOf(res["pending_sync"]) {
+				msg := strOf(res["msg"])
+				svcLog("[日常]   ⏳ AI 云原生案例：%s", msg)
+				steps = append(steps, map[string]any{"name": "AI云原生浏览案例", "ok": true, "pending_sync": true, "msg": msg, "detail": res})
 			} else {
 				msg, _ := res["msg"].(string)
 				svcLog("[日常]   ✗ AI 云原生浏览未完成：%s", msg)
@@ -5040,10 +5125,27 @@ func (s *Server) runDaily() map[string]any {
 		}
 	}
 
+	if !s.skipDisabledStep(&steps, task.CodeArtsDailySign, "码道签到") {
+		idx := nextStep()
+		t0 := time.Now()
+		svcLog("[日常] [%d/%d] 码道签到…", idx, totalSteps)
+		if sess, err := huawei.New(""); err != nil {
+			svcLog("[日常] 码道签到建立会话失败：%v", err)
+			steps = append(steps, map[string]any{"name": "码道签到", "ok": false, "msg": err.Error()})
+		} else if res, err := task.RunCodeArtsSign(sess); err != nil {
+			svcLog("[日常] 码道签到失败：%v", err)
+			steps = append(steps, map[string]any{"name": "码道签到", "ok": false, "msg": err.Error()})
+		} else {
+			okv := boolOf(res["ok"])
+			msg := strOf(res["msg"])
+			svcLog("[日常] 码道签到：%s（ok=%t，%s）", msg, okv, time.Since(t0).Round(time.Second))
+			steps = append(steps, map[string]any{"name": "码道签到", "ok": okv, "msg": msg, "detail": res})
+		}
+	}
+
 	s.recordDailySteps(acctID, steps)
 	s.invalidateGrowSnapshot(acctID)
 	out := summarizeSteps("日常", steps)
-	svcLog("[日常] ──── %s 小结：%s（耗时 %s）────", acctID, out["msg"], time.Since(dStart).Round(time.Second))
 	return out
 }
 
@@ -5060,6 +5162,9 @@ func (s *Server) runDaily() map[string]any {
 //   - 建议被采纳/被实现 (+60/+200)：取决于官方是否采纳
 //   - 每周Star一个代码仓 (+50)：接口未实现（已手动完成过）
 func (s *Server) runWeekly() map[string]any {
+	if s.cycleDisabled(config.AccountID(), "weekly") {
+		return disabledTaskResult("每周任务")
+	}
 	steps := []map[string]any{}
 	wStart := time.Now()
 	acctID := config.AccountID()
@@ -5069,18 +5174,18 @@ func (s *Server) runWeekly() map[string]any {
 	st := loadGrowState()
 	if st.OK {
 		weeklyDone := 0
-		for _, tag := range huawei.GrowTags["weekly"] {
+		for _, tag := range s.selectedTags(acctID, "weekly") {
 			if st.growDone(tag) {
 				weeklyDone++
 			}
 		}
-		svcLog("[周常] %s 本周核心进度 %d/%d 项已完成，开始检查执行", acctID, weeklyDone, len(huawei.GrowTags["weekly"]))
+		svcLog("[周常] %s 本周核心进度 %d/%d 项已完成，开始检查执行", acctID, weeklyDone, len(s.selectedTags(acctID, "weekly")))
 	} else {
 		svcLog("[周常] %s 成长中心进度查询失败（%s），将逐项检查执行", acctID, st.Err)
 	}
 
 	// 1. 云实验（旧任务「每周实践一个实验」，仅当新清单存在时运行）
-	if !st.OK || st.Tasks["weekly_lab_practice"].TaskTag != "" {
+	if s.legacyTasksAllowed(acctID) && (!st.OK || st.Tasks["weekly_lab_practice"].TaskTag != "") {
 		if st.OK {
 			if _, exists := st.Tasks["weekly_lab_practice"]; !exists {
 				goto issueStep
@@ -5124,7 +5229,10 @@ func (s *Server) runWeekly() map[string]any {
 issueStep:
 
 	// 核心周常与一次性检查共 6 项
-	const totalWeekly = 6
+	totalWeekly := len(s.selectedTags(acctID, "weekly"))
+	if s.legacyTasksAllowed(acctID) {
+		totalWeekly += 2
+	}
 	wStep := 0
 	nextW := func() int {
 		wStep++
@@ -5134,7 +5242,10 @@ issueStep:
 	// 1/6 提 Issue
 	{
 		idx := nextW()
-		if st.OK && st.growDone(huawei.TagIssuePracticeRepo) {
+		if !(s.taskAllowed(acctID, huawei.TagIssuePracticeRepo)) {
+			wStep--
+			steps = append(steps, map[string]any{"name": huawei.GrowTagTitle(huawei.TagIssuePracticeRepo), "ok": true, "disabled": true, "skipped": true, "msg": "已关闭，跳过"})
+		} else if st.OK && st.growDone(huawei.TagIssuePracticeRepo) {
 			svcLog("[周常] [%d/%d] 提 Issue：本周已完成，跳过", idx, totalWeekly)
 			steps = append(steps, map[string]any{"name": "提Issue", "ok": true, "msg": "本周已完成，跳过"})
 		} else {
@@ -5173,7 +5284,10 @@ issueStep:
 	// 2/6 Star 实践中心代码仓
 	{
 		idx := nextW()
-		if st.OK && st.growDone(huawei.TagStarPracticeRepo) {
+		if !(s.taskAllowed(acctID, huawei.TagStarPracticeRepo)) {
+			wStep--
+			steps = append(steps, map[string]any{"name": huawei.GrowTagTitle(huawei.TagStarPracticeRepo), "ok": true, "disabled": true, "skipped": true, "msg": "已关闭，跳过"})
+		} else if st.OK && st.growDone(huawei.TagStarPracticeRepo) {
 			svcLog("[周常] [%d/%d] Star 代码仓：本周已完成，跳过", idx, totalWeekly)
 			steps = append(steps, map[string]any{"name": "Star仓库", "ok": true, "msg": "本周已完成，跳过"})
 		} else {
@@ -5194,7 +5308,10 @@ issueStep:
 	// 3/6 鸿蒙每周实践案例
 	{
 		idx := nextW()
-		if st.OK && st.growDone(huawei.TagHMWeeklyCase) {
+		if !(s.taskAllowed(acctID, huawei.TagHMWeeklyCase)) {
+			wStep--
+			steps = append(steps, map[string]any{"name": huawei.GrowTagTitle(huawei.TagHMWeeklyCase), "ok": true, "disabled": true, "skipped": true, "msg": "已关闭，跳过"})
+		} else if st.OK && st.growDone(huawei.TagHMWeeklyCase) {
 			svcLog("[周常] [%d/%d] 鸿蒙每周实践：本周已完成，跳过", idx, totalWeekly)
 			steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": true, "msg": "本周已完成，跳过"})
 		} else {
@@ -5224,7 +5341,10 @@ issueStep:
 	// 4/6 AI 云原生提 Issue（每周 +60）
 	{
 		idx := nextW()
-		if st.OK && st.growDone(huawei.TagAIDevWeeklyIssue) {
+		if !(s.taskAllowed(acctID, huawei.TagAIDevWeeklyIssue)) {
+			wStep--
+			steps = append(steps, map[string]any{"name": huawei.GrowTagTitle(huawei.TagAIDevWeeklyIssue), "ok": true, "disabled": true, "skipped": true, "msg": "已关闭，跳过"})
+		} else if st.OK && st.growDone(huawei.TagAIDevWeeklyIssue) {
 			svcLog("[周常] [%d/%d] AI 云原生提 Issue：本周已完成，跳过", idx, totalWeekly)
 			steps = append(steps, map[string]any{"name": "AI云原生提Issue", "ok": true, "msg": "本周已完成，跳过"})
 		} else {
@@ -5268,7 +5388,10 @@ issueStep:
 	// 5/6 Star Grape 开源仓（一次性）
 	{
 		idx := nextW()
-		if st.OK && st.growDone(huawei.TagGrapeOpenSource) {
+		if !(s.legacyTasksAllowed(acctID)) {
+			wStep--
+			steps = append(steps, map[string]any{"name": huawei.GrowTagTitle(huawei.TagGrapeOpenSource), "ok": true, "disabled": true, "skipped": true, "msg": "已关闭，跳过"})
+		} else if st.OK && st.growDone(huawei.TagGrapeOpenSource) {
 			svcLog("[周常] [%d/%d] Star Grape（一次性）：已完成，跳过", idx, totalWeekly)
 			steps = append(steps, map[string]any{"name": "Star Grape", "ok": true, "msg": "已完成，跳过"})
 		} else {
@@ -5293,7 +5416,10 @@ issueStep:
 	// 6/6 ICT 大赛创新赛（一次性探测）
 	{
 		idx := nextW()
-		if st.OK && st.growDone(huawei.TagICTInnovation) {
+		if !(s.legacyTasksAllowed(acctID)) {
+			wStep--
+			steps = append(steps, map[string]any{"name": huawei.GrowTagTitle(huawei.TagICTInnovation), "ok": true, "disabled": true, "skipped": true, "msg": "已关闭，跳过"})
+		} else if st.OK && st.growDone(huawei.TagICTInnovation) {
 			svcLog("[周常] [%d/%d] ICT 创新赛（一次性）：已报名，跳过", idx, totalWeekly)
 			steps = append(steps, map[string]any{"name": "ICT创新赛", "ok": true, "msg": "已完成，跳过"})
 		} else {
@@ -5313,7 +5439,7 @@ issueStep:
 	}
 
 	// 兼容旧任务：开发者活动（仅清单包含时执行）
-	if st.OK && hasGrowTaskLike(st, nil, "event", "活动") {
+	if s.legacyTasksAllowed(acctID) && st.OK && hasGrowTaskLike(st, nil, "event", "活动") {
 		svcLog("[周常] 开发者活动（按清单触发）…")
 		if res, err := task.JoinEvent(false); err != nil {
 			svcLog("[周常]   ✗ 开发者活动失败：%v", err)
@@ -5346,7 +5472,12 @@ issueStep:
 // 但实际该做的自动化步骤全做完了，属于误报。
 func summarizeSteps(label string, steps []map[string]any) map[string]any {
 	okN, pendingN, failN, manualN := 0, 0, 0, 0
+	disabledN := 0
 	for _, st := range steps {
+		if boolOf(st["disabled"]) {
+			disabledN++
+			continue
+		}
 		if b, _ := st["ok"].(bool); b {
 			okN++
 			if p, _ := st["pending_sync"].(bool); p {
@@ -5361,6 +5492,9 @@ func summarizeSteps(label string, steps []map[string]any) map[string]any {
 		failN++
 	}
 	msg := fmt.Sprintf("%s：成功 %d", label, okN)
+	if disabledN > 0 {
+		msg += fmt.Sprintf("，已关闭 %d", disabledN)
+	}
 	if pendingN > 0 {
 		msg += fmt.Sprintf("（含 %d 项待同步）", pendingN)
 	}

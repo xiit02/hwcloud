@@ -16,7 +16,10 @@ Go 编写，内嵌 Web 控制台，支持 Windows 托盘运行与 Linux Docker �
 
 - **多账号管理**：独立会话与浏览器 Profile，支持会话保活和自动重登。
 - **定时巡航**：每日主巡航、兜底补漏、周/月任务补齐与全跳过静默模式，无需另配系统定时任务。
+- **按账号选择任务**：在「定时巡航 → 任务选择」分别开关每日签到、浏览体验、GitCode 任务及每月作品发布等任务，支持“仅签到”“关闭 GitCode 任务”等快捷配置；保存后，一键执行、定时巡航和周月补齐统一跳过关闭项。旧账号默认保持原有任务启用状态，关闭项不计入失败和完成进度；单步重跑前也需先开启任务。
 - **GitCode 管理**：先验证账密再保存，独立核对 Agent、AI 云原生、鸿蒙三站 OAuth 绑定。
+- **码道签到与积分**：可按账号启用码道每日签到；总览中分别显示成长中心积分和码道活动剩余积分，点击「刷新积分」更新当前账号的积分快照。
+- **界面与日志优化**：优化总览积分卡片的信息层级，并精简每日任务完成日志中的重复汇总。
 - **八种通知通道**：飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus、Server酱，支持独立启停和试发。
 - **跨平台部署**：Windows 托盘与开机自启；Linux Docker 内置 Chromium 和受登录保护的 noVNC。
 
@@ -33,6 +36,7 @@ Go 编写，内嵌 Web 控制台，支持 Windows 托盘运行与 Linux Docker �
 | 每日 | 浏览鸿蒙案例 (+10) | ✅ | 协议/浏览器自动化 |
 | 每日 | Star 鸿蒙案例代码仓 (+30) | ✅ | 需绑定 GitCode |
 | 每日 | 体验 AI 云原生实践案例 (+30) | ✅ | 无需安装本地码道 IDE |
+| 每日 | 码道每日签到 | ✅ | 按账号启用，积分独立显示 |
 | 每周 | Star Agent 实践代码仓 (+50) | ✅ | 需绑定 GitCode |
 | 每周 | 给 Agent 实践仓提 Issue (+60) | ✅ | 支持 `data/issue_feature.md` 自定义内容 |
 | 每周 | 鸿蒙云端实践案例 (+100) | ✅ | 使用免费体验版 |
@@ -157,7 +161,7 @@ node scripts/tests/gitcode-credentials.test.cjs
 维护者可用 Python 3 预览发布说明：
 
 ```bash
-python scripts/release_notes.py --tag v3.2.3 --repo xiit02/hwcloud --output release-notes.md
+python scripts/release_notes.py --tag v3.2.5 --repo xiit02/hwcloud --output release-notes.md
 ```
 
 ---

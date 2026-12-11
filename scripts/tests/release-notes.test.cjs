@@ -15,13 +15,13 @@ function run(tag, custom='') {
   return result;
 }
 try {
-  assert(fs.readFileSync(path.join(root,'internal/web/overview.go'),'utf8').includes('"3.2.3"'));
-  assert(fs.readFileSync(path.join(root,'internal/web/static/index.html'),'utf8').includes('>v3.2.3<'));
-  assert.equal(run('v3.2.3').status,0);
+  assert(fs.readFileSync(path.join(root,'internal/web/overview.go'),'utf8').includes('"3.2.5"'));
+  assert(fs.readFileSync(path.join(root,'internal/web/static/index.html'),'utf8').includes('>v3.2.5<'));
+  assert.equal(run('v3.2.5').status,0);
   const latest = fs.readFileSync(out,'utf8');
-  assert(latest.includes('v3.2.3/cloudgrow-win-amd64.zip'));
-  assert(latest.includes('ghcr.io/example/project:3.2.3'));
-  assert(latest.includes('/compare/v3.2.2...v3.2.3'));
+  assert(latest.includes('v3.2.5/cloudgrow-win-amd64.zip'));
+  assert(latest.includes('ghcr.io/example/project:3.2.5'));
+  assert(latest.includes('/compare/v3.2.3...v3.2.5'));
   assert(latest.includes('Server酱'));
   assert(latest.includes('先验证后保存'));
   assert(latest.includes('### Windows 桌面 / 云电脑'));

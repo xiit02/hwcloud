@@ -28,15 +28,18 @@ type SSOState struct {
 
 // StepStatus describes one step of the daily task pipeline for dashboard rendering.
 type StepStatus struct {
-	Key      string `json:"key"`
-	Name     string `json:"name"`
-	Tag      string `json:"tag"`
-	Reward   string `json:"reward"`
-	Mode     string `json:"mode"`
-	Done     bool   `json:"done"`
-	Status   string `json:"status"` // done | pending | failed | conditional
-	Message  string `json:"message"`
-	Duration string `json:"duration,omitempty"`
+	Key        string `json:"key"`
+	Name       string `json:"name"`
+	Tag        string `json:"tag"`
+	Reward     string `json:"reward"`
+	Mode       string `json:"mode"`
+	Enabled    bool   `json:"enabled"`
+	Disabled   bool   `json:"disabled"`
+	Done       bool   `json:"done"`
+	Status     string `json:"status"` // done | pending | failed | conditional
+	Message    string `json:"message"`
+	Duration   string `json:"duration,omitempty"`
+	recordedAt time.Time
 }
 
 type growSnapshot struct {
@@ -177,6 +180,9 @@ func (s *Server) recordDailySteps(id string, steps []map[string]any) {
 	}
 	m := map[string]StepStatus{}
 	for _, st := range steps {
+		if boolOf(st["disabled"]) {
+			continue
+		}
 		nm, _ := st["name"].(string)
 		msg, _ := st["msg"].(string)
 		okv, _ := st["ok"].(bool)
@@ -187,11 +193,12 @@ func (s *Server) recordDailySteps(id string, steps []map[string]any) {
 				status = "done"
 			}
 			m[key] = StepStatus{
-				Key:     key,
-				Name:    nm,
-				Done:    okv,
-				Status:  status,
-				Message: msg,
+				Key:        key,
+				Name:       nm,
+				Done:       okv,
+				Status:     status,
+				Message:    msg,
+				recordedAt: time.Now(),
 			}
 		}
 	}
@@ -202,6 +209,8 @@ func dailyStepKeyByName(name string) string {
 	switch name {
 	case "签到", "每日签到":
 		return "sign"
+	case "码道签到":
+		return "codearts_sign"
 	case "DevSpace", "体验 AI DevSpace", "AI DevSpace 体验":
 		return "devspace"
 	case "发文章":
@@ -293,6 +302,7 @@ func (s *Server) buildPipelineForAccount(id string) []StepStatus {
 		{Key: "harmony_daily", Name: "鸿蒙浏览案例", Tag: huawei.TagHMDailyCaseView, Reward: "+10", Mode: "Chrome"},
 		{Key: "harmony_star", Name: "鸿蒙代码仓 Star", Tag: huawei.TagHMStarCaseRepo, Reward: "+30", Mode: "Chrome"},
 		{Key: "aidev_case", Name: "AI 云原生实践", Tag: huawei.TagAIDevDailyCaseView, Reward: "+30", Mode: "Chrome"},
+		{Key: "codearts_sign", Name: "码道签到", Tag: task.CodeArtsDailySign, Reward: "码道积分 · 按活动", Mode: "API"},
 	}
 
 	s.teleMu.RLock()
@@ -304,17 +314,26 @@ func (s *Server) buildPipelineForAccount(id string) []StepStatus {
 		s.refreshGrowSnapshotAsync(id)
 	}
 
+	acc, _ := s.store.Get(id)
 	out := make([]StepStatus, 0, len(defs))
 	for _, d := range defs {
 		item := StepStatus{
-			Key:    d.Key,
-			Name:   d.Name,
-			Tag:    d.Tag,
-			Reward: d.Reward,
-			Mode:   d.Mode,
-			Status: "pending",
+			Key:     d.Key,
+			Name:    d.Name,
+			Tag:     d.Tag,
+			Reward:  d.Reward,
+			Mode:    d.Mode,
+			Status:  "pending",
+			Enabled: true,
 		}
-		if hasSnap && snap.State.OK {
+		disabled := (!acc.TaskEnabled(d.Tag) && d.Key != "blog") || (acc != nil && d.Key == "blog" && acc.TaskPolicy != nil)
+		if disabled {
+			item.Enabled, item.Disabled = false, true
+			item.Status, item.Message = "disabled", "已关闭，自动跳过"
+			out = append(out, item)
+			continue
+		}
+		if d.Key != "codearts_sign" && hasSnap && snap.State.OK {
 			if d.Key == "blog" {
 				needBlog := false
 				for tag, t := range snap.State.Tasks {
@@ -340,8 +359,8 @@ func (s *Server) buildPipelineForAccount(id string) []StepStatus {
 			}
 		}
 		if lastMap != nil {
-			if st, ok := lastMap[d.Key]; ok {
-				if !hasSnap || !snap.State.OK {
+			if st, ok := lastMap[d.Key]; ok && (d.Key != "codearts_sign" || st.recordedAt.In(time.Local).Format("2006-01-02") == time.Now().Format("2006-01-02")) {
+				if d.Key == "codearts_sign" || !hasSnap || !snap.State.OK {
 					item.Done = st.Done
 					item.Status = st.Status
 				}
@@ -541,51 +560,53 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		totalPoints = -1
 	}
 
+	codeArtsPoints := map[string]any{"balance": nil}
+	if selectedID != "" {
+		stateDir := filepath.Join(config.Root(), "accounts", selectedID, "state")
+		if balance, at, ok := task.CachedCodeArtsBalance(stateDir); ok {
+			codeArtsPoints["balance"] = balance
+			codeArtsPoints["updated_at"] = at.Local().Format("2006-01-02 15:04")
+		}
+	}
+
 	kaDur := s.keepAliveInterval()
 	kaMin := int(kaDur / time.Minute)
 	if kaMin <= 0 {
 		kaMin = int(defaultKeepAliveInterval / time.Minute)
 	}
 
-	// 从已缓存的成长中心快照汇总当前账号的日/周/月进度（零额外网络请求）
-	periodic := map[string]any{
-		"ready":         false,
-		"daily_done":    0,
-		"daily_total":   len(huawei.GrowTags["daily"]),
-		"weekly_done":   0,
-		"weekly_total":  len(huawei.GrowTags["weekly"]),
-		"monthly_done":  0,
-		"monthly_total": len(huawei.GrowTags["monthly"]),
-	}
+	periodic := map[string]any{"ready": false}
 	s.teleMu.RLock()
-	if snap, ok := s.growCache[selectedID]; ok && snap.State.OK {
-		dHit, wHit, mHit := 0, 0, 0
-		for _, tag := range huawei.GrowTags["daily"] {
-			if snap.State.growDone(tag) {
-				dHit++
+	snap, ready := s.growCache[selectedID]
+	for _, cycle := range []string{"daily", "weekly", "monthly"} {
+		tags := s.selectedTags(selectedID, cycle)
+		hit := 0
+		for _, tag := range tags {
+			if ready && snap.State.OK && snap.State.growDone(tag) {
+				hit++
 			}
 		}
-		for _, tag := range huawei.GrowTags["weekly"] {
-			if snap.State.growDone(tag) {
-				wHit++
+		total := len(tags)
+		if cycle == "daily" {
+			for _, step := range pipeline {
+				if step.Key == "codearts_sign" && step.Enabled && !step.Disabled {
+					total++
+					if step.Done {
+						hit++
+					}
+				}
 			}
 		}
-		for _, tag := range huawei.GrowTags["monthly"] {
-			if snap.State.growDone(tag) {
-				mHit++
-			}
-		}
-		periodic["ready"] = true
-		periodic["daily_done"] = dHit
-		periodic["weekly_done"] = wHit
-		periodic["monthly_done"] = mHit
+		periodic[cycle+"_total"] = total
+		periodic[cycle+"_done"] = hit
 	}
+	periodic["ready"] = ready && snap.State.OK
 	s.teleMu.RUnlock()
 
 	writeJSON(w, map[string]any{
 		"app": map[string]any{
 			"name":                   "CloudGrow",
-			"version":                "3.2.3",
+			"version":                "3.2.5",
 			"platform":               runtime.GOOS + "/" + runtime.GOARCH,
 			"home":                   config.Root(),
 			"tray_mode":              trayOn,
@@ -608,6 +629,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		},
 		"selected_account": selectedID,
 		"total_points":     totalPoints,
+		"codearts_points":  codeArtsPoints,
 		"today_delta":      todayDelta,
 		"trend_7d":         trend,
 		"accounts":         accountsOut,
@@ -799,8 +821,12 @@ func (s *Server) handleRunStep(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stepName := "step-" + step
+	if tag := taskTagForAction(stepName); tag != "" && !s.taskAllowed(id, tag) {
+		writeJSON(w, map[string]any{"error": "该任务已关闭，请先在任务选择中开启"})
+		return
+	}
 	switch step {
-	case "sign", "devspace", "harmony_daily", "harmony_star", "aidev_case":
+	case "sign", "devspace", "harmony_daily", "harmony_star", "aidev_case", "codearts_sign":
 	default:
 		writeJSON(w, map[string]any{"error": "不支持的单步任务: " + step})
 		return
@@ -846,6 +872,16 @@ func (s *Server) handleRunStep(w http.ResponseWriter, r *http.Request) {
 					return map[string]any{"ok": false, "msg": err.Error()}
 				}
 				return map[string]any{"ok": true, "msg": out["msg"], "detail": out}
+			case "codearts_sign":
+				sess, err := huawei.NewForAccount(stateDir)
+				if err != nil {
+					return map[string]any{"ok": false, "msg": err.Error()}
+				}
+				out, err := task.RunCodeArtsSign(sess)
+				if err != nil {
+					return map[string]any{"ok": false, "msg": err.Error()}
+				}
+				return map[string]any{"ok": boolOf(out["ok"]), "done": out["done"], "already": out["already"], "msg": out["msg"], "detail": out}
 			case "devspace":
 				out, err := task.RunDevSpaceBrowser(nil, false)
 				if err != nil {
@@ -892,7 +928,7 @@ func (s *Server) handleRunStep(w http.ResponseWriter, r *http.Request) {
 				}
 				done, _ := out["done"].(bool)
 				already, _ := out["already"].(bool)
-				return map[string]any{"ok": done || already, "msg": out["msg"], "detail": out}
+				return map[string]any{"ok": done || already || boolOf(out["pending_sync"]), "pending_sync": boolOf(out["pending_sync"]), "msg": out["msg"], "detail": out}
 			}
 			return map[string]any{"ok": false, "msg": "未知步骤"}
 		}).(map[string]any)
@@ -904,6 +940,21 @@ func (s *Server) handleRunStep(w http.ResponseWriter, r *http.Request) {
 			} else {
 				errMsg = "执行未完成"
 			}
+		}
+		if step == "codearts_sign" {
+			status := "done"
+			if !boolOf(res["ok"]) {
+				status = "failed"
+			}
+			s.teleMu.Lock()
+			last := s.stepCache[id]
+			updated := make(map[string]StepStatus, len(last)+1)
+			for key, value := range last {
+				updated[key] = value
+			}
+			updated[step] = StepStatus{Key: step, Name: "码道签到", Done: boolOf(res["ok"]), Status: status, Message: strOf(res["msg"]), recordedAt: time.Now()}
+			s.stepCache[id] = updated
+			s.teleMu.Unlock()
 		}
 		s.invalidateGrowSnapshot(id)
 		s.finishJob(jobID, res, errMsg)

@@ -68,7 +68,6 @@ func PublishBlog(opts BlogOptions) (map[string]any, error) {
 	if err := page.Locator("#blogTitle").Fill(opts.Title); err != nil {
 		return nil, err
 	}
-	// BLOG_WAIT_PATCH
 	// 点「Markdown格式编辑」。原来只认这一个精确文案，站点微调就会点空，
 	// 后面自然找不到 iframe —— 报错却是「iframe 未加载」，误导排查方向。
 	clickedMD := false
@@ -82,7 +81,6 @@ func PublishBlog(opts BlogOptions) (map[string]any, error) {
 		}
 	}
 	if !clickedMD {
-		shotBlogFail(page, "markdown-btn")
 		return nil, fmt.Errorf("找不到「Markdown格式编辑」按钮（页面可能改版）")
 	}
 	page.WaitForTimeout(2000)
@@ -110,7 +108,6 @@ func PublishBlog(opts BlogOptions) (map[string]any, error) {
 		for _, f := range page.Frames() {
 			urls = append(urls, f.URL())
 		}
-		shotBlogFail(page, "no-iframe")
 		return nil, fmt.Errorf("Markdown 编辑器 iframe 未加载（等了 25s，当前页面 frames: %v）",
 			trimFrameURLs(urls))
 	}
@@ -187,13 +184,4 @@ func trimFrameURLs(urls []string) []string {
 		return []string{"(无)"}
 	}
 	return out
-}
-
-// shotBlogFail 发文章失败时截图存档，便于事后定位。
-// 截图失败不影响主流程 —— 它本身只是诊断辅助。
-func shotBlogFail(page playwright.Page, tag string) {
-	path := "/tmp/blog-fail-" + tag + ".png"
-	_, _ = page.Screenshot(playwright.PageScreenshotOptions{
-		Path: playwright.String(path),
-	})
 }

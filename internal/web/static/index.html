@@ -52,7 +52,7 @@
         </div>
         <div class="brand-meta">
           <div class="brand-title">CloudGrow</div>
-          <div class="brand-sub"><span class="pill-mini">v3.2.3</span><span id="brandModeText">托盘运行中</span></div>
+          <div class="brand-sub"><span class="pill-mini">v3.2.5</span><span id="brandModeText">托盘运行中</span></div>
         </div>
       </div>
 
@@ -63,7 +63,7 @@
         </button>
         <button class="nav-item" data-view="accounts">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-          <span>账号与会话</span>
+          <span>账号与会话</span><span id="navAccountsBadge" class="nav-badge hidden">0 在线</span>
         </button>
         <button class="nav-item" data-view="pipeline">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
@@ -71,11 +71,11 @@
         </button>
         <button class="nav-item" data-view="scheduler">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-          <span>定时巡航</span>
+          <span>定时巡航</span><span id="navSchedulerDot" class="nav-dot" aria-hidden="true"></span>
         </button>
         <button class="nav-item" data-view="push">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
-          <span>通知推送</span>
+          <span>通知推送</span><span id="navPushBadge" class="nav-badge nav-badge-emerald hidden">已启</span>
         </button>
         <button class="nav-item" data-view="logs">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -90,7 +90,7 @@
             <span id="trayStatusText">托盘后台常驻中</span>
           </div>
           <div class="daemon-metrics">
-            <span>内存 <strong id="sysMemory">-- MB</strong></span>
+            <span>内存 <strong id="sysMemory">-- MB</strong></span><button type="button" id="keepaliveSchedulePill" class="btn-link daemon-interval">每 15 分钟保活</button>
             <span>下次保活 <strong id="keepaliveCountdown">--:--</strong></span>
           </div>
           <label class="switch-inline">
@@ -111,22 +111,21 @@
     <main class="main-area">
       <header class="topbar">
         <div class="topbar-left">
-          <div>
-            <div class="topbar-title-row">
-              <h2 id="viewTitle">总览仪表盘</h2>
-              <span class="status-chip" id="keepaliveSchedulePill">每 15 分钟保活</span>
-            </div>
-            <p class="topbar-sub" id="viewSubtitle">24 小时无人值守 · 云电脑常驻巡航</p>
+          <div class="topbar-crumb">CloudGrow <span>/</span> <span id="viewCrumb">总览仪表盘</span></div>
+          <div class="topbar-title-row">
+            <h2 id="viewTitle">总览仪表盘</h2>
+            <span id="topbarStatusPill" class="topbar-status-pill"><span class="pulse-dot mini"></span><span id="topbarStatusText">后台自动巡检中</span></span>
+            <span class="topbar-sub" id="viewSubtitle">进度、当前执行与需要处理的事项</span>
           </div>
         </div>
-        <div id="topbarActions" class="topbar-actions">
-          <select id="accountSelector" class="select-input" title="切换查看账号"></select>
-          <button id="btnTriggerKeepalive" class="btn btn-secondary">
-            <span>立即保活</span>
-          </button>
-          <button id="btnRunAllDaily" class="btn btn-primary">
-            <span>▶ 一键执行日常</span>
-          </button>
+        <div class="topbar-right">
+          <div id="topbarActions" class="topbar-actions">
+            <select id="accountSelector" class="select-input" aria-label="当前查看账号" title="切换查看账号"></select>
+            <button id="btnRunAllDaily" class="btn btn-primary">
+              <span>执行全部账号日常</span>
+            </button>
+          </div>
+          <span id="topbarClock" class="topbar-clock" aria-hidden="true">--:--</span>
         </div>
       </header>
 
@@ -144,82 +143,112 @@
       <section id="view-overview" class="view active">
         <div class="kpi-grid">
           <div class="kpi-card kpi-accent-emerald">
-            <div class="kpi-label">当前总积分</div>
-            <div class="kpi-value-row">
-              <span class="kpi-value" id="kpiTotalPoints">—</span>
+            <div class="kpi-head-row">
+              <span class="kpi-label">成长中心积分</span>
               <span class="badge badge-emerald" id="kpiTodayDelta">今日 +0</span>
             </div>
+            <div class="kpi-value-row">
+              <span class="kpi-value" id="kpiTotalPoints">—</span>
+              <span class="kpi-unit">pt</span>
+            </div>
+            <div class="kpi-codearts" id="kpiCodeArtsPoints">码道积分：待查询</div>
+            <div id="kpiPointsSpark" class="kpi-spark" aria-hidden="true"></div>
             <div class="kpi-sub" id="kpiPointsHint">同步自华为云成长中心最新快照</div>
           </div>
 
           <div class="kpi-card kpi-accent-cyan">
-            <div class="kpi-label">SSO 会话保活</div>
+            <div class="kpi-head-row">
+              <span class="kpi-label">在线账号 · SSO 保活</span>
+              <span class="badge badge-muted" id="kpiSsoBadge">检测中</span>
+            </div>
             <div class="kpi-value-row">
-              <span class="badge-lg badge-muted" id="kpiSsoBadge">检测中</span>
+              <span class="kpi-value" id="kpiOnlineAccounts">0 / 0</span>
+              <span class="kpi-unit">在线</span>
             </div>
             <div class="kpi-sub" id="kpiSsoSub">authui/isLogin 实时触活</div>
           </div>
 
           <div class="kpi-card kpi-accent-blue">
-            <div class="kpi-label">今日任务进度</div>
-            <div class="kpi-value-row">
-              <span class="kpi-value kpi-value-sm" id="kpiGrowBadge">— / 5</span>
+            <div class="kpi-head-row">
+              <span class="kpi-label">今日任务进度</span>
               <span class="badge badge-cyan" id="kpiGrowStateTag">检测中</span>
+            </div>
+            <div class="kpi-value-row kpi-value-split">
+              <div>
+                <span class="kpi-value kpi-value-sm" id="kpiGrowBadge">— / 5</span>
+                <span class="kpi-unit">已完成</span>
+              </div>
+              <span class="kpi-pct" id="kpiDailyPct">0%</span>
             </div>
             <div class="mini-progress"><div id="kpiDailyProgressBar" class="mini-progress-fill" style="width:0%"></div></div>
             <div class="kpi-sub" id="kpiGrowSub">周常 -- · 月度 --</div>
           </div>
 
           <div class="kpi-card kpi-accent-violet">
-            <div class="kpi-label">消息推送通道</div>
+            <div class="kpi-head-row">
+              <span class="kpi-label">消息推送状态</span>
+              <span class="badge badge-muted" id="kpiPushBadge">未启用</span>
+            </div>
             <div class="kpi-value-row">
-              <span class="badge-lg badge-muted" id="kpiPushBadge">未启用</span>
+              <span class="kpi-value kpi-value-sm" id="kpiPushCount">0 通道</span>
             </div>
             <div class="kpi-sub" id="kpiPushSub">任务战报 &amp; 掉线强提醒</div>
           </div>
         </div>
 
-        <div class="overview-mid-grid">
-          <div class="card">
+        <!-- Slim Single-Line Live Execution Strip (replaces tall legacy card) -->
+        <section class="overview-exec-strip" aria-labelledby="overviewExecutionHeading">
+          <div class="exec-strip-left">
+            <span class="pulse-dot mini"></span>
+            <h3 id="overviewExecutionHeading" class="sr-only">当前执行</h3>
+            <span id="overviewExecutionBadge" class="badge badge-muted">空闲</span>
+            <strong id="overviewExecutionTitle">暂无正在执行的任务</strong>
+            <span class="exec-strip-sep" aria-hidden="true">|</span>
+            <span class="exec-strip-detail" id="overviewExecutionDetail">可在任务流水线查看状态或手动运行。</span>
+          </div>
+          <button type="button" class="btn-link exec-strip-link" data-nav="pipeline">任务明细 →</button>
+        </section>
+
+        <!-- Main Above-the-Fold Grid: 7-Day Trend Chart (Left) + Attention Panel (Right) -->
+        <div class="overview-main-grid">
+          <div class="card overview-chart-card">
             <div class="card-header compact">
               <div>
-                <h3>近 7 日积分增长趋势</h3>
-                <p class="card-sub" id="trendSubtitle">每日积分快照趋势</p>
+                <h3>近 7 日积分趋势</h3>
+                <p class="card-sub" id="trendSubtitle">最近 7 日每日积分增长快照</p>
               </div>
-              <button id="btnRefreshBeans" class="btn btn-ghost btn-sm">刷新积分</button>
+              <div class="chart-head-right">
+                <span id="trendSummaryStats" class="trend-summary-stats"></span>
+                <button id="btnRefreshBeans" class="btn btn-ghost btn-sm">刷新积分</button>
+              </div>
             </div>
             <div id="trendChartBox" class="trend-chart-box"></div>
           </div>
 
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h3>今日执行流水线 <span id="pipelineCountBadge" class="pill-count">0/6</span></h3>
-                <p class="card-sub" id="overviewAccountDesc">暂未添加账号，点击右侧「Chrome 登录」开始</p>
-              </div>
-              <div class="btn-group">
-                <button id="btnQuickAddOrLogin" class="btn btn-secondary btn-sm">Chrome 登录</button>
-                <button id="btnQuickGitCode" class="btn btn-ghost btn-sm">GitCode</button>
-              </div>
+          <section class="card overview-attention-card" aria-labelledby="overviewAttentionHeading">
+            <div class="card-header compact">
+              <h3 id="overviewAttentionHeading">待处理事项 &amp; 异常预警</h3>
+              <button type="button" class="btn-link" data-nav="accounts">管理账号 →</button>
             </div>
-            <div id="overviewPipelineList" class="pipeline-list compact"></div>
-          </div>
+            <ul id="overviewAttentionList" class="overview-event-list"></ul>
+          </section>
         </div>
 
-        <div class="card" style="margin-top:16px">
+        <!-- Bottom Horizontal 3-Column Recent Activity Strip -->
+        <div class="card overview-recent-card">
           <div class="card-header compact">
-            <h3>实时运行日志预览</h3>
-            <button class="btn-link" data-nav="logs">打开完整终端 →</button>
+            <h3>近期巡航动态</h3>
+            <button type="button" class="btn-link" data-nav="logs">查看全部日志 →</button>
           </div>
-          <div id="overviewLogPreview" class="log-terminal mini"></div>
+          <ul id="overviewRecentActivity" class="overview-recent-grid"></ul>
         </div>
       </section>
 
       <!-- VIEW 2: ACCOUNTS -->
       <section id="view-accounts" class="view">
-        <div class="section-toolbar">
-          <p class="muted-text">支持多账号独立 Chrome Profile 与 Cookie 隔离，自动保活失效时优先使用本机 Chrome 账密静默重登。</p>
-          <button id="btnOpenAddAccount" class="btn btn-primary">+ 添加华为云账号</button>
+        <div class="section-toolbar accounts-toolbar">
+          <div class="accounts-search"><label class="sr-only" for="accountSearch">搜索账号</label><input id="accountSearch" type="search" placeholder="搜索账号或备注…"><span id="accountsCount" class="muted-text">暂无账号</span></div>
+          <button id="btnOpenAddAccount" class="btn btn-primary">+ 添加账号</button>
         </div>
         <div id="accountsGrid" class="accounts-grid"></div>
       </section>
@@ -233,7 +262,7 @@
               <strong id="pipeDailyCount">-- / 5</strong>
             </div>
             <div class="mini-progress"><div id="pipeDailyBar" class="mini-progress-fill" style="width:0%"></div></div>
-            <div class="summary-mini-sub">签到 · DevSpace · 鸿蒙 · AI 云原生</div>
+            <div class="summary-mini-sub">签到 · 码道 · DevSpace · 鸿蒙 · AI 云原生</div>
           </div>
           <div class="summary-mini-card">
             <div class="summary-mini-head">
@@ -254,7 +283,7 @@
         </div>
 
         <div class="section-toolbar">
-          <p class="muted-text">支持整套日常 / 周常 / 月度手动触发，也可对每日任务任意单步独立重跑调试。</p>
+          <p class="muted-text">当前账号的执行明细与单项操作；关闭的任务需先在「任务选择」中开启。</p>
           <div class="btn-group">
             <button id="btnRunWeeklySingle" class="btn btn-secondary">执行当前号周常</button>
             <button id="btnRunCloudPractice" class="btn btn-secondary">鸿蒙云端实践 (+100)</button>
@@ -276,37 +305,31 @@
 
       <!-- VIEW 4: UNIFIED CRUISE SCHEDULER -->
       <section id="view-scheduler" class="view">
-        <div class="card hero-keepalive-card">
-          <div class="hero-ka-left">
-            <div class="hero-ka-title-row">
-              <h3>后台 SSO 主动保活</h3>
-              <span class="badge badge-emerald" id="schedKeepaliveBadge">运行中</span>
-            </div>
-            <p class="card-sub">定时触活华为云认证中心与成长中心；掉线时若已存账密，优先通过本机 Chrome 静默重登，失败才发送告警。</p>
-          </div>
-          <div class="segmented-control" id="kaIntervalSeg" role="group" aria-label="保活间隔">
-            <button type="button" class="seg-btn active" data-ka-min="15">15 分钟 · 推荐</button>
-            <button type="button" class="seg-btn" data-ka-min="20">20 分钟</button>
-            <button type="button" class="seg-btn" data-ka-min="30">30 分钟</button>
-            <button type="button" class="seg-btn" data-ka-min="60">60 分钟</button>
-          </div>
+        <div class="scheduler-tabs" role="tablist" aria-label="定时巡航设置">
+          <button type="button" id="schedulerTabTimes" class="scheduler-tab active" role="tab" aria-selected="true" aria-controls="schedulerTimesPanel" data-scheduler-tab="times">执行计划</button>
+          <button type="button" id="schedulerTabTasks" class="scheduler-tab" role="tab" aria-selected="false" aria-controls="schedulerTasksPanel" data-scheduler-tab="tasks">任务选择</button>
         </div>
-
+        <div id="schedulerTimesPanel" role="tabpanel" aria-labelledby="schedulerTabTimes">
         <div class="cruise-grid">
-          <!-- Left Card: Unified Daily Cruise Time Points -->
-          <div class="card">
+          <!-- Left Card: Daily Execution Time Tiles + Highlighted Task Selection CTA + Keepalive Interval -->
+          <div class="card cruise-left-card">
             <div class="card-header">
               <div>
-                <h3>每日定时巡航时间点</h3>
-                <p class="card-sub">可设早间主巡航 + 晚间兜底补漏，支持多时间点</p>
+                <h3>定时巡航时间配置</h3>
+                <p class="card-sub">设置每日巡航与兜底时间，到点后后台自动按序执行</p>
               </div>
               <button id="btnOpenAddSchedule" class="btn btn-primary btn-sm">+ 添加时间点</button>
             </div>
 
-            <div id="cruiseScheduleList" class="cruise-time-list"></div>
+            <div class="cruise-sublabel">每日执行时间</div>
+            <div id="cruiseScheduleList" class="cruise-time-grid"></div>
 
-            <div class="cruise-info-strip">
-              ✓ 所有步骤均带幂等预检：已完成项自动秒跳过；建议配 1 个主时间点（如 09:00）+ 1 个晚间兜底（如 20:00）。
+            <div class="cruise-info-strip schedule-scope-link">
+              <div class="scope-link-copy">
+                <strong>查看任务选择</strong>
+                <span>到点后按各账号的任务选择执行，点击配置每个账号的巡航范围。</span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btnOpenTaskSelection">进入任务选择 →</button>
             </div>
 
             <div id="legacyPeriodicStrip" class="legacy-strip hidden">
@@ -316,32 +339,37 @@
               </div>
               <button type="button" id="btnCleanLegacySchedules" class="btn btn-secondary btn-sm">一键清理</button>
             </div>
+
+            <div class="schedule-keepalive-inline">
+              <div class="schedule-keepalive-title">
+                <h4>后台会话保活频率</h4>
+                <span class="badge badge-emerald" id="schedKeepaliveBadge">运行中</span>
+                <p class="card-sub">独立于执行计划运行，防止成长中心与 SSO 掉线</p>
+              </div>
+              <div class="segmented-control" id="kaIntervalSeg" role="group" aria-label="保活间隔">
+                <button type="button" class="seg-btn active" data-ka-min="15">15 分钟 · 推荐</button>
+                <button type="button" class="seg-btn" data-ka-min="20">20 分钟</button>
+                <button type="button" class="seg-btn" data-ka-min="30">30 分钟</button>
+                <button type="button" class="seg-btn" data-ka-min="60">60 分钟</button>
+              </div>
+            </div>
           </div>
 
-          <!-- Right Card: Cruise Content Toggles -->
-          <div class="card">
+          <!-- Right Card: Cruise Scope & Rule Switches -->
+          <div class="card cruise-right-card">
             <div class="card-header">
               <div>
-                <h3>每次巡航包含内容</h3>
-                <p class="card-sub">按 日常 → 周常 → 月度 顺序串行执行，避免并发冲突</p>
+                <h3>巡航周期与规则配置</h3>
+                <p class="card-sub">周常、月度任务智能补齐与推送静默策略</p>
               </div>
             </div>
 
             <div class="cruise-scope-list">
-              <div class="cruise-scope-item">
-                <div class="scope-icon scope-cyan">日</div>
-                <div class="scope-body">
-                  <div class="scope-title">每日任务</div>
-                  <div class="scope-desc">每日签到、AI DevSpace、鸿蒙浏览与 Star、AI 云原生浏览</div>
-                </div>
-                <span class="badge badge-emerald">核心必选</span>
-              </div>
-
               <label class="cruise-scope-item interactive">
                 <div class="scope-icon scope-indigo">周</div>
                 <div class="scope-body">
-                  <div class="scope-title">自动补齐每周任务</div>
-                  <div class="scope-desc">检测到本周未完成项时自动执行，完成后整周跳过</div>
+                  <div class="scope-title">每日巡航后检查周任务</div>
+                  <div class="scope-desc">只补齐任务选择中已开启且未完成的周任务</div>
                 </div>
                 <span class="switch-toggle">
                   <input type="checkbox" id="cruiseWeeklyCheck" checked>
@@ -352,8 +380,8 @@
               <label class="cruise-scope-item interactive">
                 <div class="scope-icon scope-violet">月</div>
                 <div class="scope-body">
-                  <div class="scope-title">自动投稿每月展览馆 (+200)</div>
-                  <div class="scope-desc">本月未完成时自动 AI 创作并投稿，提交后本月锁防重</div>
+                  <div class="scope-title">每日巡航后检查月任务</div>
+                  <div class="scope-desc">只补齐已开启的月任务，已提交作品不会重复投稿</div>
                 </div>
                 <span class="switch-toggle">
                   <input type="checkbox" id="cruiseMonthlyCheck" checked>
@@ -379,19 +407,64 @@
             </div>
           </div>
         </div>
+        </div>
+
+        <div id="schedulerTasksPanel" class="hidden" role="tabpanel" aria-labelledby="schedulerTabTasks">
+          <div class="card task-policy-account-card">
+            <div class="field-compact">
+              <label for="taskPolicyAccountSelect">配置账号</label>
+              <select id="taskPolicyAccountSelect" class="select-input" aria-label="选择任务配置账号"><option value="">暂无账号</option></select>
+            </div>
+            <div class="task-policy-account-copy">
+              <p class="muted-text">每个账号独立保存，互不影响</p>
+              <strong id="taskPolicyPresetLabel">选择账号后配置任务</strong>
+            </div>
+          </div>
+          <div id="taskPolicyEmpty" class="card task-policy-empty hidden">
+            <h3>还没有华为云账号</h3>
+            <p class="muted-text">请先添加账号并完成登录，再选择需要自动执行的任务。</p>
+            <button type="button" id="taskPolicyAddAccount" class="btn btn-primary">+ 添加华为云账号</button>
+          </div>
+          <div id="taskPolicyEditor" class="hidden">
+            <div class="task-policy-presets">
+              <strong>快捷配置</strong>
+              <div class="btn-group" role="group" aria-label="任务快捷配置">
+                <button type="button" class="btn btn-secondary btn-sm" data-task-policy-preset="sign">仅签到</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-task-policy-preset="no-gitcode">关闭 GitCode 任务</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-task-policy-preset="all">全部开启</button>
+              </div>
+            </div>
+            <p class="task-policy-help">关闭的任务会在定时巡航、一键执行及周月补齐中跳过，不计入失败。保存后仅自动执行所选任务，不附加旧版博客、活动或赛事步骤。</p>
+            <div id="taskPolicyMessage" class="inline-alert info hidden" role="status" aria-live="polite"></div>
+            <div id="taskPolicyCards" class="task-policy-grid" aria-live="polite"></div>
+            <div class="task-policy-savebar">
+              <div>
+                <strong id="taskPolicyEnabledSummary">正在读取任务配置…</strong>
+                <p id="taskPolicyEnabledDetail" class="muted-text">请选择需要执行的任务</p>
+              </div>
+              <div class="btn-group">
+                <button type="button" id="taskPolicyReload" class="btn btn-secondary">重新读取</button>
+                <button type="button" id="taskPolicySave" class="btn btn-primary" disabled>保存配置</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
 
-      <!-- VIEW 5: PUSH (Scheme A: Master-Detail Split) -->
+      <!-- VIEW 5: PUSH -->
       <section id="view-push" class="view">
+        <div class="card comms-push-summary">
+          <div class="comms-push-status">
+            <strong id="pushActiveSummaryBadge" aria-live="polite">正在读取通道…</strong>
+            <div id="pushActiveChannels" class="comms-push-active" aria-label="已启用的通道"></div>
+          </div>
+          <span class="muted-text">保存后可试发；已存密钥留空保留</span>
+        </div>
         <div class="push-split-grid">
-          <!-- Left: Compact Channel List -->
+          <!-- Left: channel navigation -->
           <div class="card push-list-card">
-            <div class="card-header compact" style="margin-bottom:12px">
-              <div>
-                <h3>推送通道</h3>
-                <p class="card-sub">按需启用任意一个或多个通道</p>
-              </div>
-              <span class="badge badge-muted" id="pushActiveSummaryBadge">未启用</span>
+            <div class="card-header compact">
+              <h3>推送通道</h3>
             </div>
             <div class="channel-list" id="pushChannelList" role="tablist" aria-label="推送通道列表">
               <button type="button" class="channel-item selected" data-push-ch="feishu" role="tab" aria-selected="true">
@@ -839,8 +912,8 @@
             <div class="push-panel hidden" id="pushPanel-serverchan">
               <div class="card-header">
                 <div>
-                  <h3>Server酱 推送配置</h3>
-                  <p class="card-sub">填写 Server酱 SendKey 接收任务战报与会话告警；与其他通道独立启用。</p>
+                  <h3>Server酱</h3>
+                  <p class="card-sub">使用 Turbo 的 SCT SendKey</p>
                 </div>
                 <span class="badge badge-muted" id="serverchanStatusBadge">未配置</span>
               </div>
@@ -875,64 +948,91 @@
               </form>
             </div>
           </div>
-        </div>
 
-        <!-- Bottom: Shared Event Triggers -->
-        <div class="card" style="margin-top:16px">
+          <!-- Right Column: Shared event preferences + Live Message Preview -->
+        <div class="card comms-push-events">
           <div class="card-header compact">
             <div>
-              <h3>全局推送触发规则</h3>
-              <p class="card-sub">所有已启用的推送通道共用以下触发条件（日常巡航、任务异常、会话掉线分别提醒）</p>
+              <h3>接收哪些通知</h3>
+              <p class="card-sub">所有启用的通道共用</p>
             </div>
-            <button type="button" id="btnSavePushEvents" class="btn btn-secondary btn-sm">保存事件开关</button>
+            <button type="button" id="btnSavePushEvents" class="btn btn-secondary btn-sm">保存通知规则</button>
           </div>
           <div class="push-events-grid">
             <label class="switch-row-modern">
-              <span>每日巡航 / 任务完成推送战报</span>
+              <span>任务完成</span>
               <span class="switch-toggle">
                 <input type="checkbox" id="pushEventDoneCheck">
                 <span class="switch-slider"></span>
               </span>
             </label>
             <label class="switch-row-modern">
-              <span>任务执行失败立即告警</span>
+              <span>任务异常</span>
               <span class="switch-toggle">
                 <input type="checkbox" id="pushEventFailCheck">
                 <span class="switch-slider"></span>
               </span>
             </label>
             <label class="switch-row-modern">
-              <span class="switch-label-group">SSO 会话失效立即掉线提醒 <span class="badge badge-emerald">强烈建议</span></span>
+              <span>会话失效</span>
               <span class="switch-toggle">
                 <input type="checkbox" id="pushEventExpiredCheck">
                 <span class="switch-slider"></span>
               </span>
             </label>
           </div>
+          <div class="push-preview-card" aria-label="推送战报样式预览">
+            <div class="push-preview-head">
+              <span class="push-preview-title">推送效果预览 · CloudGrow 巡航战报</span>
+              <span id="pushPreviewTime" class="push-preview-time">实时预览</span>
+            </div>
+            <ul class="push-preview-list" id="pushPreviewBody">
+              <li><span>账号</span><strong id="pushPreviewAccount">暂未添加账号</strong></li>
+              <li><span>今日进度</span><strong id="pushPreviewProgress">— / 5</strong></li>
+              <li><span>当前积分</span><strong id="pushPreviewPoints">—</strong></li>
+            </ul>
+            <div class="push-preview-foot">系统运行正常 · 完成后自动推送明细战报</div>
+          </div>
+        </div>
         </div>
       </section>
 
       <!-- VIEW 6: LOGS -->
       <section id="view-logs" class="view">
-        <div id="logsAccountStrip" class="logs-account-strip"></div>
-
-        <div class="section-toolbar">
-          <div class="chip-group" id="logFilterChips">
-            <button class="chip active" data-level="all">全部日志</button>
-            <button class="chip" data-level="keepalive">仅保活</button>
-            <button class="chip" data-level="daily">日常 / 任务</button>
-            <button class="chip" data-level="push">通知推送</button>
-            <button class="chip" data-level="error">告警 / 异常 <span id="logErrorCountBadge" class="chip-count hidden">0</span></button>
+        <div class="comms-log-toolbar">
+          <label class="comms-log-account" for="logsAccountStrip">
+            <span>日志中的账号</span>
+            <select id="logsAccountStrip" class="select-input" title="只匹配日志文字中出现的账号 ID"><option value="">全部账号</option></select>
+          </label>
+          <label class="comms-log-search" for="logSearchInput">
+            <span>搜索运行日志</span>
+            <input id="logSearchInput" class="search-input" type="search" placeholder="任务、账号 ID 或错误原因…">
+          </label>
+          <div class="btn-group comms-log-actions">
+            <button id="btnRefreshLogs" type="button" class="btn btn-secondary btn-sm">刷新</button>
+            <button id="btnExportLogs" type="button" class="btn btn-secondary btn-sm" disabled>导出筛选结果</button>
           </div>
-          <div class="btn-group">
-            <span id="logCountBadge" class="log-count-pill"></span>
-            <input id="logSearchInput" class="search-input" placeholder="过滤关键字…">
-            <button id="btnExportLogs" class="btn btn-ghost btn-sm">导出</button>
-            <button id="btnToggleLogScroll" class="btn btn-secondary btn-sm">自动滚动：开</button>
-            <button id="btnRefreshLogs" class="btn btn-ghost btn-sm">刷新</button>
+          <div class="chip-group" id="logFilterChips" role="group" aria-label="日志类型">
+            <button type="button" class="chip active" data-level="all" aria-pressed="true">全部</button>
+            <button type="button" class="chip" data-level="keepalive" aria-pressed="false">保活</button>
+            <button type="button" class="chip" data-level="daily" aria-pressed="false">任务</button>
+            <button type="button" class="chip" data-level="push" aria-pressed="false">通知</button>
+            <button type="button" class="chip" data-level="error" aria-pressed="false">异常 <span id="logErrorCountBadge" class="chip-count hidden">0</span></button>
           </div>
+          <button id="btnToggleLogScroll" type="button" class="btn btn-secondary btn-sm" aria-pressed="true">跟随最新：开</button>
         </div>
-        <div id="fullLogTerminal" class="log-terminal full"></div>
+        <div class="comms-log-caption">
+          <span class="muted-text">账号筛选匹配日志中的 ID，未标注账号的记录请在「全部账号」查看。</span>
+          <span id="logCountBadge" class="log-count-pill" role="status">正在读取日志…</span>
+        </div>
+        <div class="card comms-log-table">
+          <div class="comms-log-row comms-log-head" aria-hidden="true"><span>时间</span><span>类型</span><span>内容</span></div>
+          <div id="fullLogTerminal" class="comms-log-body" role="region" aria-label="运行日志记录" tabindex="0"></div>
+        </div>
+        <div id="logLatestIssue" class="card comms-log-issue hidden">
+          <div><strong>最近异常</strong><span id="logLatestIssueTime" class="muted-text"></span><p id="logLatestIssueMessage"></p></div>
+          <button id="btnShowLogIssues" type="button" class="btn btn-secondary btn-sm">仅看异常</button>
+        </div>
       </section>
     </main>
   </div>
@@ -942,7 +1042,7 @@
     <div id="modalDialog" class="modal-card">
       <div class="modal-header">
         <h3 id="modalTitle">操作</h3>
-        <button id="modalCloseBtn" class="icon-close">×</button>
+        <button id="modalCloseBtn" class="icon-close" aria-label="关闭弹窗">×</button>
       </div>
       <div id="modalBody" class="modal-body"></div>
     </div>

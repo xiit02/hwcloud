@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"cloudgrow/internal/config"
-	"cloudgrow/internal/textutil"
 	"cloudgrow/internal/fsutil"
+	"cloudgrow/internal/textutil"
 )
 
 // Account 描述一个华为云账号的配置与状态。
 type Account struct {
-	ID       string `json:"id"`        // 目录名，通常是手机号
+	ID       string `json:"id"` // 目录名，通常是手机号
 	Phone    string `json:"phone"`
 	Password string `json:"password,omitempty"` // 明文存储，仅本机使用
 
@@ -44,6 +44,8 @@ type Account struct {
 	// 老账号的 account.json 里没有这个字段，读出来是 nil，
 	// 按默认值 true 处理（保持原有行为不变）。
 	AutoKeepAlive *bool `json:"auto_keep_alive,omitempty"`
+
+	TaskPolicy map[string]bool `json:"task_policy,omitempty"`
 
 	// 设备信任相关
 	HwidCasSid string `json:"hwid_cas_sid,omitempty"`
@@ -75,11 +77,11 @@ type Account struct {
 	GitCodeBindMsg string `json:"gitcode_bind_msg,omitempty"`
 
 	// 状态（运行时更新）
-	Alive     bool    `json:"alive"`
-	Username  string  `json:"username,omitempty"`
+	Alive      bool    `json:"alive"`
+	Username   string  `json:"username,omitempty"`
 	RemainDays float64 `json:"remain_days,omitempty"`
-	LastCheck string  `json:"last_check,omitempty"`
-	LastError string  `json:"last_error,omitempty"`
+	LastCheck  string  `json:"last_check,omitempty"`
+	LastError  string  `json:"last_error,omitempty"`
 
 	// 任务执行记录
 	LastSign     string `json:"last_sign,omitempty"`
@@ -178,7 +180,9 @@ func (s *Store) List() []Account {
 	defer s.mu.RUnlock()
 	out := make([]Account, 0, len(s.list))
 	for _, a := range s.list {
-		out = append(out, *a)
+		cp := *a
+		cp.TaskPolicy = cloneTaskPolicy(a.TaskPolicy)
+		out = append(out, cp)
 	}
 	return out
 }
@@ -190,6 +194,7 @@ func (s *Store) Get(id string) (*Account, bool) {
 	for _, a := range s.list {
 		if a.ID == id {
 			cp := *a
+			cp.TaskPolicy = cloneTaskPolicy(a.TaskPolicy)
 			return &cp, true
 		}
 	}
