@@ -99,6 +99,10 @@ func clonePushConfig(src *pushPlusConfig) pushPlusConfig {
 		cp := *src.ServerChan
 		cfg.ServerChan = &cp
 	}
+	if src.Webhook != nil {
+		cp := *src.Webhook
+		cfg.Webhook = &cp
+	}
 	return cfg
 }
 
@@ -151,7 +155,7 @@ func (c *pushPlusConfig) anyExtraChannelOn() bool {
 	if c == nil {
 		return false
 	}
-	return c.feishuOn() || c.emailOn() || c.dingTalkOn() || c.weComOn() || c.telegramOn() || c.serverChanOn()
+	return c.feishuOn() || c.emailOn() || c.dingTalkOn() || c.weComOn() || c.telegramOn() || c.serverChanOn() || c.webhookOn()
 }
 
 func (c *pushPlusConfig) anyChannelOn() bool {
@@ -171,7 +175,7 @@ func (c *pushPlusConfig) anyChannelConfigured() bool {
 		c.emailConfigured() ||
 		c.dingTalkConfigured() ||
 		c.weComConfigured() ||
-		c.telegramConfigured() || c.serverChanConfigured()
+		c.telegramConfigured() || c.serverChanConfigured() || c.webhookConfigured()
 }
 
 func (c *pushPlusConfig) activeChannelNames() []string {
@@ -196,6 +200,9 @@ func (c *pushPlusConfig) activeChannelNames() []string {
 	}
 	if c.serverChanOn() {
 		names = append(names, "Server酱")
+	}
+	if c.webhookOn() {
+		names = append(names, "Webhook")
 	}
 	if c.barkOn() {
 		names = append(names, "Bark")
@@ -291,6 +298,26 @@ func sendFeishu(cfg *feishuConfig, title, content string, isAlert bool) error {
 		if isAlert {
 			tpl = "red"
 		}
+		if strings.Contains(title, "部分失败") || strings.Contains(title, "等待同步") || strings.Contains(title, "人工") || strings.Contains(title, "待确认") {
+			tpl = "orange"
+		}
+		var fields []map[string]any
+		var details []string
+		for _, line := range strings.Split(content, LF) {
+			if strings.HasPrefix(line, "账号：") || strings.HasPrefix(line, "成长中心积分") || strings.HasPrefix(line, "码道活动积分") || strings.HasPrefix(line, "任务结果：") || strings.HasPrefix(line, "耗时：") {
+				isShort := strings.HasPrefix(line, "账号：") || strings.HasPrefix(line, "码道活动积分：")
+				fields = append(fields, map[string]any{"is_short": isShort, "text": map[string]any{"tag": "plain_text", "content": line}})
+			} else {
+				details = append(details, line)
+			}
+		}
+		elements := []map[string]any{}
+		if len(fields) > 0 {
+			elements = append(elements, map[string]any{"tag": "div", "fields": fields}, map[string]any{"tag": "hr"})
+		}
+		if len(details) > 0 {
+			elements = append(elements, map[string]any{"tag": "div", "text": map[string]any{"tag": "plain_text", "content": strings.Join(details, LF)}})
+		}
 		payload["msg_type"] = "interactive"
 		payload["card"] = map[string]any{
 			"config": map[string]any{
@@ -303,12 +330,7 @@ func sendFeishu(cfg *feishuConfig, title, content string, isAlert bool) error {
 				},
 				"template": tpl,
 			},
-			"elements": []map[string]any{
-				{
-					"tag":     "markdown",
-					"content": content,
-				},
-			},
+			"elements": elements,
 		}
 	}
 
@@ -378,13 +400,13 @@ func sendDingTalk(cfg *dingTalkConfig, title, content string) error {
 		endpoint = fmt.Sprintf("%s%stimestamp=%d&sign=%s", endpoint, sep, tsMs, sign)
 	}
 
-	mdBody := strings.ReplaceAll(strings.TrimSpace(content), "\r\n", "\n")
+	mdBody := strings.ReplaceAll(markdownNotification(title, content), "\r\n", "\n")
 	mdBody = strings.ReplaceAll(mdBody, "\n", "  \n")
 	payload := map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]any{
 			"title": title,
-			"text":  "### " + title + "\n\n" + mdBody,
+			"text":  mdBody,
 		},
 	}
 	body, err := json.Marshal(payload)
@@ -435,7 +457,7 @@ func sendWeCom(cfg *weComConfig, title, content string) error {
 	payload := map[string]any{
 		"msgtype": "markdown",
 		"markdown": map[string]any{
-			"content": "**" + title + "**\n" + strings.TrimSpace(content),
+			"content": markdownNotification(title, content),
 		},
 	}
 	body, err := json.Marshal(payload)
@@ -484,10 +506,15 @@ func sendTelegram(cfg *telegramConfig, title, content string) error {
 		return err
 	}
 	endpoint := fmt.Sprintf("%s/bot%s/sendMessage", apiBase, strings.TrimSpace(cfg.BotToken))
+	text := strings.TrimSpace(title + "\n\n" + content)
 	payload := map[string]any{
 		"chat_id":                  strings.TrimSpace(cfg.ChatID),
-		"text":                     strings.TrimSpace(title + "\n\n" + content),
+		"text":                     text,
 		"disable_web_page_preview": true,
+	}
+	if strings.Contains(content, "任务结果：") {
+		payload["text"] = telegramNotificationHTML(title, content)
+		payload["parse_mode"] = "HTML"
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -774,6 +801,13 @@ func sendEmailSMTPReal(cfg *emailConfig, title, content string) error {
 func (s *Server) dispatchExtraChannels(cfg *pushPlusConfig, evLabel, title, content string, isAlert bool) {
 	if cfg == nil {
 		return
+	}
+	if cfg.webhookOn() {
+		if err := sendWebhook(cfg.Webhook, evLabel, title, content, isAlert); err != nil {
+			svcLog("[推送] Webhook 发送失败（%s）：%v", evLabel, err)
+		} else {
+			svcLog("[推送] Webhook 已发送（%s）：%s", evLabel, title)
+		}
 	}
 	if cfg.serverChanOn() {
 		if err := sendServerChan(cfg.ServerChan, title, content); err != nil {

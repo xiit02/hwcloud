@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -35,7 +36,7 @@ func TestTaskPolicyDefaultsAndCatalogue(t *testing.T) {
 		t.Fatal("incorrect partial policy")
 	}
 	enabled := legacy.TaskEnabledMap()
-	if len(enabled) != 11 || enabled["daily_login"] || enabled[codeArtsDailySign] {
+	if len(enabled) != 11 || enabled["daily_login"] || enabled[codeArtsDailySign] || !enabled["ai_devspace_try"] {
 		t.Fatal("incorrect complete map")
 	}
 	enabled["daily_login"] = true
@@ -55,6 +56,100 @@ func TestTaskPolicyDefaultsAndCatalogue(t *testing.T) {
 			t.Fatal("missing JSON field: " + key)
 		}
 	}
+}
+
+func TestAddHuaweiAccountSeparatesSamePhoneByLoginAccount(t *testing.T) {
+	t.Setenv("CLOUDGROW_HOME", t.TempDir())
+	t.Run("separate stable reload", func(t *testing.T) {
+		store := &Store{dir: t.TempDir()}
+		first, err := store.AddHuaweiAccount("13800138000", "tenant-a", "password-a", "user-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := store.AddHuaweiAccount("13800138000", "tenant-b", "password-b", "user-b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstID, secondID := first.ID, second.ID
+		if firstID == secondID || store.AccountDir(firstID) == store.AccountDir(secondID) {
+			t.Fatal("same-phone accounts share a directory")
+		}
+		updated, err := store.AddHuaweiAccount("13800138000", "tenant-b", "new-password", "user-b")
+		if err != nil || updated.ID != secondID || len(store.List()) != 2 {
+			t.Fatalf("same login lost stable identity: %v", err)
+		}
+		if _, err := store.AddHuaweiAccount("13800138000", "tenant-b", "wrong-password", "user-a"); err == nil {
+			t.Fatal("different real identity replaced credentials")
+		}
+		reloaded := &Store{dir: store.dir}
+		if err := reloaded.load(); err != nil {
+			t.Fatal(err)
+		}
+		a, okA := reloaded.Get(firstID)
+		b, okB := reloaded.Get(secondID)
+		if !okA || !okB || len(reloaded.List()) != 2 || a.Password != "password-a" || a.Username != "user-a" || b.Password != "new-password" || b.Username != "user-b" || b.LoginAccount != "tenant-b" {
+			t.Fatal("persistent accounts or credentials were mixed")
+		}
+		again, err := reloaded.AddHuaweiAccount("13800138000", "tenant-b", "password-again", "user-b")
+		if err != nil || again.ID != secondID || len(reloaded.List()) != 2 {
+			t.Fatalf("reload changed login identity: %v", err)
+		}
+	})
+	t.Run("legacy Add keeps original ID", func(t *testing.T) {
+		store := &Store{dir: t.TempDir(), list: []*Account{{ID: "old-id", Phone: "13800138000", Username: "display-user", Password: "old"}}}
+		a, err := store.Add("13800138000", "new")
+		if err != nil || a.ID != "old-id" || a.Password != "new" || a.Username != "display-user" || a.LoginAccount != "" || len(store.List()) != 1 {
+			t.Fatalf("legacy Add changed identity: %v", err)
+		}
+		b, err := store.AddHuaweiAccount("13800138000", "display-user", "other", "other-user")
+		if err != nil || b.ID == a.ID || len(store.List()) != 2 || a.Password != "new" {
+			t.Fatalf("display username treated as login identity: %v", err)
+		}
+	})
+	t.Run("case sensitive identity", func(t *testing.T) {
+		store := &Store{dir: t.TempDir()}
+		a, err := store.AddHuaweiAccount("13800138000", "Tenant", "a", "a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := store.AddHuaweiAccount("13800138000", "tenant", "b", "b")
+		if err != nil || a.ID == b.ID || a.Password != "a" {
+			t.Fatalf("case-sensitive logins were merged: %v", err)
+		}
+	})
+	t.Run("safe directory names", func(t *testing.T) {
+		store := &Store{dir: t.TempDir()}
+		seen := map[string]bool{}
+		for _, phone := range []string{"a/b", "a_b", "CON", "_login_staging_private", "."} {
+			a, err := store.AddHuaweiAccount(phone, phone, "password", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if invalidAccountID(a.ID) || sanitize(a.ID) != a.ID || strings.HasPrefix(strings.ToLower(a.ID), "_login_staging") || seen[strings.ToLower(a.ID)] {
+				t.Fatalf("unsafe or shared account ID %q", a.ID)
+			}
+			seen[strings.ToLower(a.ID)] = true
+		}
+	})
+	t.Run("persist failure leaves memory unchanged", func(t *testing.T) {
+		dir := t.TempDir()
+		old := &Account{ID: "existing", Phone: "13800138000", LoginAccount: "tenant-a", Username: "user-a", Password: "old"}
+		store := &Store{dir: dir, list: []*Account{old}}
+		if err := os.MkdirAll(filepath.Join(dir, old.ID, "account.json"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AddHuaweiAccount(old.Phone, old.LoginAccount, "new", "user-a"); err == nil || old.Password != "old" || len(store.List()) != 1 {
+			t.Fatal("failed update polluted memory")
+		}
+		blocked := filepath.Join(t.TempDir(), "blocked")
+		if err := os.WriteFile(blocked, []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		newStore := &Store{dir: blocked}
+		if _, err := newStore.AddHuaweiAccount("13800138000", "tenant-a", "password", "user-a"); err == nil || len(newStore.List()) != 0 {
+			t.Fatal("failed creation polluted memory")
+		}
+	})
 }
 
 func TestStoreTaskPolicyClonesAndPersists(t *testing.T) {

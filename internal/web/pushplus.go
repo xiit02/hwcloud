@@ -4,19 +4,22 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"cloudgrow/internal/config"
+	"cloudgrow/internal/task"
 )
 
-// pushPlusConfig 持久化在 state/pushplus.json 中，支持飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus 与 Server酱 Turbo 八通道独立配置。
+// pushPlusConfig 持久化在 state/pushplus.json 中，支持飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus、Server酱 Turbo 与通用 Webhook 九通道独立配置。
 type pushPlusConfig struct {
 	Token           string            `json:"token"`
 	Enabled         bool              `json:"enabled"`
@@ -32,6 +35,7 @@ type pushPlusConfig struct {
 	WeCom           *weComConfig      `json:"wecom,omitempty"`
 	Telegram        *telegramConfig   `json:"telegram,omitempty"`
 	ServerChan      *serverChanConfig `json:"serverchan,omitempty"`
+	Webhook         *webhookConfig    `json:"webhook,omitempty"`
 }
 
 type pushPlusEvents struct {
@@ -310,108 +314,323 @@ func sendBark(rawURL, title, content string) error {
 	return sendBarkRich(rawURL, barkPayload{Title: title, Body: content, Group: "CloudGrow", Icon: barkHuaweiIcon, Level: "active"})
 }
 
+type taskNotificationSummary struct {
+	Total, Done, Pending, Failed, Manual, Unknown, Disabled                                  int
+	Accounts, AccountsDone, AccountsPending, AccountsFailed, AccountsManual, AccountsUnknown int
+	OverallFailed                                                                            bool
+	Known                                                                                    bool
+	Details                                                                                  []string
+}
+
+func buildTaskNotificationSummary(result map[string]any) taskNotificationSummary {
+	var summary taskNotificationSummary
+	if result == nil {
+		return summary
+	}
+	if accts, ok := result["accounts"].([]batchAcctResult); ok && len(accts) > 0 {
+		summary.Accounts = len(accts)
+		for _, acct := range accts {
+			part := buildTaskNotificationSummaryFromLines(acct.Steps)
+			if acct.TaskSteps != nil {
+				part = buildTaskNotificationSummary(map[string]any{"steps": acct.TaskSteps})
+				if len(acct.Steps) > len(acct.TaskSteps) {
+					extra := buildTaskNotificationSummaryFromLines(acct.Steps[len(acct.TaskSteps):])
+					part.Total += extra.Total
+					part.Done += extra.Done
+					part.Pending += extra.Pending
+					part.Failed += extra.Failed
+					part.Manual += extra.Manual
+					part.Unknown += extra.Unknown
+					part.Details = append(part.Details, extra.Details...)
+				}
+			}
+			if len(acct.Steps) == 0 && len(acct.TaskSteps) == 0 {
+				part = buildTaskNotificationSummary(map[string]any{"ok": acct.OK, "msg": acct.Msg})
+			}
+			if !acct.OK && part.Manual == 0 {
+				part.OverallFailed = true
+			}
+			summary.Total += part.Total
+			summary.Done += part.Done
+			summary.Pending += part.Pending
+			summary.Failed += part.Failed
+			summary.Manual += part.Manual
+			summary.Unknown += part.Unknown
+			summary.Disabled += part.Disabled
+			summary.Known = summary.Known || part.Known
+			summary.OverallFailed = summary.OverallFailed || part.OverallFailed
+			switch {
+			case part.Failed > 0 || part.OverallFailed:
+				summary.AccountsFailed++
+			case part.Manual > 0:
+				summary.AccountsManual++
+			case part.Pending > 0:
+				summary.AccountsPending++
+			case part.Unknown > 0 || !part.Known:
+				summary.AccountsUnknown++
+			default:
+				summary.AccountsDone++
+			}
+			name := acct.Remark
+			if name == "" {
+				name = acct.ID
+			}
+			if len(accts) > 1 {
+				summary.Details = append(summary.Details, name+"："+part.resultLine())
+			}
+			for _, detail := range part.Details {
+				summary.Details = append(summary.Details, detail)
+			}
+		}
+		return summary
+	}
+	steps, hasSteps := result["steps"].([]map[string]any)
+	if !hasSteps || len(steps) == 0 {
+		summary.Known = false
+		if ok, exists := result["ok"].(bool); exists {
+			summary.Known = true
+			summary.OverallFailed = !ok
+		}
+		if strOf(result["error"]) != "" {
+			summary.Known = true
+			summary.OverallFailed = true
+		}
+		if summary.OverallFailed {
+			reason := strOf(result["error"])
+			if reason == "" {
+				reason = strOf(result["msg"])
+			}
+			if reason != "" {
+				summary.Details = []string{"❌ " + clipStr(reason, 160)}
+			}
+		}
+		return summary
+	}
+	summary.Known = true
+	for _, step := range steps {
+		if boolOf(step["disabled"]) {
+			summary.Disabled++
+			continue
+		}
+		summary.Total++
+		name := strOf(step["name"])
+		msg := strOf(step["msg"])
+		detail := name
+		if msg != "" {
+			detail += "：" + clipStr(msg, 160)
+		}
+		switch {
+		case boolOf(step["manual"]) || needsManual(step):
+			summary.Manual++
+			summary.Details = append(summary.Details, "👤 "+detail)
+		case boolOf(step["pending_sync"]) || boolOf(step["pending_check"]):
+			summary.Pending++
+			summary.Details = append(summary.Details, "⏳ "+detail)
+		case boolOf(step["ok"]):
+			summary.Done++
+		default:
+			if _, exists := step["ok"].(bool); !exists {
+				summary.Unknown++
+				summary.Details = append(summary.Details, "？ "+detail)
+			} else {
+				summary.Failed++
+				summary.Details = append(summary.Details, "❌ "+detail)
+			}
+		}
+	}
+	return summary
+}
+
+func buildTaskNotificationSummaryFromLines(lines []string) taskNotificationSummary {
+	var summary taskNotificationSummary
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		summary.Known = true
+		if strings.Contains(line, "已关闭") {
+			summary.Disabled++
+			continue
+		}
+		summary.Total++
+		switch {
+		case strings.HasPrefix(line, "👤 ") || strings.HasPrefix(line, "⚠ "):
+			summary.Manual++
+			summary.Details = append(summary.Details, line)
+		case strings.HasPrefix(line, "⏳ "):
+			summary.Pending++
+			summary.Details = append(summary.Details, line)
+		case strings.HasPrefix(line, "✓ "):
+			summary.Done++
+		case strings.HasPrefix(line, "✗ "):
+			summary.Failed++
+			summary.Details = append(summary.Details, "❌ "+strings.TrimPrefix(line, "✗ "))
+		default:
+			summary.Unknown++
+			summary.Details = append(summary.Details, "？ "+line)
+		}
+	}
+	return summary
+}
+
+func (s taskNotificationSummary) statusLabel() string {
+	if s.Failed > 0 || s.OverallFailed {
+		if s.Done > 0 || s.Pending > 0 || s.Manual > 0 {
+			return "部分失败"
+		}
+		return "失败"
+	}
+	if s.Manual > 0 {
+		return "需人工处理"
+	}
+	if s.Pending > 0 {
+		return "已提交，等待同步"
+	}
+	if s.Unknown > 0 || !s.Known {
+		return "状态待确认"
+	}
+	if s.Total == 0 && s.Disabled > 0 {
+		return "任务已关闭"
+	}
+	if s.Total == 0 {
+		return "执行成功（无任务明细）"
+	}
+	return "全部完成"
+}
+
+func (s taskNotificationSummary) resultLine() string {
+	if s.Total == 0 {
+		if s.Disabled > 0 {
+			return fmt.Sprintf("已关闭 %d 项", s.Disabled)
+		}
+		return s.statusLabel()
+	}
+	line := fmt.Sprintf("完成 %d · 待同步 %d · 失败 %d", s.Done, s.Pending, s.Failed)
+	if s.Manual > 0 {
+		line += fmt.Sprintf(" · 待人工 %d", s.Manual)
+	}
+	if s.Unknown > 0 {
+		line += fmt.Sprintf(" · 未确认 %d", s.Unknown)
+	}
+	return line + fmt.Sprintf("（共 %d 项）", s.Total)
+}
+
+func (s taskNotificationSummary) details() string { return strings.Join(s.Details, LF) }
+
+func codeArtsBalanceForNotify(id string) string {
+	if id == "" || id == batchAllID {
+		return "未知"
+	}
+	balance, at, ok := task.CachedCodeArtsBalance(filepath.Join(config.Root(), "accounts", id, "state"))
+	if !ok {
+		return "未知"
+	}
+	return fmt.Sprintf("%s（缓存 %s）", strconv.FormatFloat(balance, 'f', -1, 64), at.Local().Format("01-02 15:04"))
+}
+
+func markdownNotification(title, content string) string {
+	escape := strings.NewReplacer("\\", "\\\\", "*", "\\*", "_", "\\_", "[", "\\[", "]", "\\]", "<", "&lt;", ">", "&gt;", "`", "\\`")
+	return "**" + escape.Replace(title) + "**" + LF + LF + escape.Replace(strings.TrimSpace(content))
+}
+
+func telegramNotificationHTML(title, content string) string {
+	return "<b>" + html.EscapeString(strings.TrimSpace(title)) + "</b>\n" + html.EscapeString(strings.TrimSpace(content))
+}
+
+func buildTaskNotificationContent(n *jobNotify, beanLines []beanLine, beanTotal int, beanAny bool) (string, taskNotificationSummary) {
+	summary := buildTaskNotificationSummary(n.Result)
+	var b strings.Builder
+	if len(beanLines) > 1 {
+		fmt.Fprintf(&b, "账号统计：完成 %d · 待同步 %d · 失败 %d · 待人工 %d · 未确认 %d%s", summary.AccountsDone, summary.AccountsPending, summary.AccountsFailed, summary.AccountsManual, summary.AccountsUnknown, LF)
+		fmt.Fprintf(&b, "成长中心积分合计：%s%s", knownPointsSummary(beanLines, beanTotal, beanAny), LF)
+	}
+	for _, line := range beanLines {
+		id := line.AccountID
+		if id == "" && n.Account != batchAllID {
+			id = n.Account
+		}
+		points := "未知"
+		if line.OK {
+			points = formatPoints(line.Beans)
+			if entry, ok := cachedPointsEntry(id); ok && entry.Points == line.Beans {
+				points += "（缓存 " + entry.At.Local().Format("01-02 15:04") + "）"
+			}
+		}
+		if len(beanLines) == 1 {
+			fmt.Fprintf(&b, "账号：%s%s成长中心积分：%s%s码道活动积分：%s%s", line.Label, LF, points, LF, codeArtsBalanceForNotify(id), LF)
+		} else {
+			fmt.Fprintf(&b, "• %s：成长中心 %s · 码道 %s%s", line.Label, points, codeArtsBalanceForNotify(id), LF)
+		}
+	}
+	fmt.Fprintf(&b, "任务结果：%s%s", summary.resultLine(), LF)
+	if detail := summary.details(); detail != "" {
+		b.WriteString("需要关注：" + LF + detail + LF)
+	}
+	if summary.Done > 0 && len(summary.Details) > 0 {
+		fmt.Fprintf(&b, "其余 %d 项已完成%s", summary.Done, LF)
+	}
+	if summary.Pending > 0 {
+		b.WriteString("注：待同步不代表平台已确认完成。" + LF)
+	}
+	if n.ErrMsg != "" && !summary.OverallFailed && summary.Failed == 0 {
+		b.WriteString("异常：" + clipStr(n.ErrMsg, 120) + LF)
+	}
+	fmt.Fprintf(&b, "耗时：%s%s时间：%s", n.Elapsed.Round(time.Second), LF, time.Now().Format("01-02 15:04"))
+	return strings.TrimSpace(b.String()), summary
+}
+
+func formatPoints(n int) string { return strconv.Itoa(n) }
+
+func knownPointsSummary(lines []beanLine, total int, any bool) string {
+	if !any {
+		return "未知"
+	}
+	if allBeansKnown(lines) {
+		return formatPoints(total)
+	}
+	return fmt.Sprintf("已知部分 %s（含未知账号）", formatPoints(total))
+}
+
 func buildBarkJobPayload(n *jobNotify, status string, failed bool, beanLines []beanLine, beanTotal int, beanAny bool) barkPayload {
+	summary := buildTaskNotificationSummary(n.Result)
 	badge, level := "✅", "active"
 	if failed {
 		badge, level = "⚠️", "timeSensitive"
+	} else if summary.Pending > 0 || summary.Manual > 0 || summary.Unknown > 0 {
+		badge = "⏳"
 	}
-	label := strings.TrimSpace(n.Label)
+	label := strings.TrimPrefix(strings.TrimSpace(n.Label), "全部 · ")
 	if label == "" {
 		label = "任务"
 	}
-	title := fmt.Sprintf("%s 华为云 · %s%s", badge, label, status)
+	if status == "" {
+		status = summary.statusLabel()
+	}
+	title := fmt.Sprintf("%s CloudGrow · %s %s", badge, label, status)
 	var subParts []string
-	if beanAny {
-		if len(beanLines) == 1 {
-			subParts = append(subParts, fmt.Sprintf("当前积分 %d", beanLines[0].Beans))
-		} else if allBeansKnown(beanLines) {
-			subParts = append(subParts, fmt.Sprintf("合计积分 %d（%d个账号）", beanTotal, len(beanLines)))
+	if summary.Total > 0 {
+		title += fmt.Sprintf("（%d/%d）", summary.Done, summary.Total)
+	}
+	if len(beanLines) == 1 {
+		if beanLines[0].OK {
+			subParts = append(subParts, "成长中心 "+formatPoints(beanLines[0].Beans))
 		} else {
-			subParts = append(subParts, fmt.Sprintf("已知积分 %d（含未知）", beanTotal))
+			subParts = append(subParts, "成长中心未知")
 		}
+		id := beanLines[0].AccountID
+		if id == "" {
+			id = n.Account
+		}
+		subParts = append(subParts, "码道 "+codeArtsBalanceForNotify(id))
+	} else if len(beanLines) > 1 {
+		subParts = append(subParts, "成长中心合计 "+knownPointsSummary(beanLines, beanTotal, beanAny))
 	}
 	if n.Elapsed > 0 {
-		subParts = append(subParts, fmt.Sprintf("耗时 %s", n.Elapsed.Round(time.Second)))
+		subParts = append(subParts, n.Elapsed.Round(time.Second).String())
 	}
-	var b strings.Builder
-	if len(beanLines) == 1 {
-		b.WriteString("👤 账号：" + beanLines[0].Label + LF)
-	} else if len(beanLines) > 1 {
-		b.WriteString("👥 账号积分：" + LF)
-		for _, bl := range beanLines {
-			if bl.OK {
-				fmt.Fprintf(&b, "• %s：%d 分%s", bl.Label, bl.Beans, LF)
-			} else {
-				fmt.Fprintf(&b, "• %s：未知%s", bl.Label, LF)
-			}
-		}
-	}
-	if n.Result != nil {
-		if rawSteps, ok := n.Result["steps"].([]map[string]any); ok && len(rawSteps) > 0 {
-			b.WriteString("📋 执行明细：" + LF)
-			for _, st := range rawSteps {
-				name, _ := st["name"].(string)
-				okVal, _ := st["ok"].(bool)
-				pendingSync, _ := st["pending_sync"].(bool)
-				msg, _ := st["msg"].(string)
-				icon := "✅"
-				if pendingSync {
-					icon = "⏳"
-				} else if !okVal {
-					icon = "❌"
-				}
-				if msg != "" {
-					fmt.Fprintf(&b, "• %s %s：%s%s", icon, name, clipStr(msg, 48), LF)
-				} else {
-					fmt.Fprintf(&b, "• %s %s%s", icon, name, LF)
-				}
-			}
-		} else if accts, ok := n.Result["accounts"].([]batchAcctResult); ok && len(accts) > 0 {
-			if len(accts) == 1 && len(accts[0].Steps) > 0 {
-				b.WriteString("📋 执行明细：" + LF)
-				for _, line := range accts[0].Steps {
-					fmt.Fprintf(&b, "• %s%s", formatNotifyStepLine(line), LF)
-				}
-			} else {
-				b.WriteString("📋 账号结果：" + LF)
-				for _, a := range accts {
-					name := a.ID
-					if a.Remark != "" {
-						name = a.Remark
-					}
-					icon := "✅"
-					if !a.OK {
-						icon = "❌"
-					}
-					fmt.Fprintf(&b, "• %s %s：%s%s", icon, name, clipStr(a.Msg, 64), LF)
-				}
-			}
-		} else if lines, ok := n.Result["lines"].([]string); ok && len(lines) > 0 {
-			b.WriteString("📋 执行结果：" + LF)
-			for _, line := range lines {
-				fmt.Fprintf(&b, "• %s%s", formatNotifyStepLine(line), LF)
-			}
-		}
-	}
-	if n.ErrMsg != "" {
-		fmt.Fprintf(&b, "❗ 异常：%s%s", clipStr(n.ErrMsg, 120), LF)
-	}
-	fmt.Fprintf(&b, "🕒 %s", time.Now().Format("01-02 15:04"))
-	return barkPayload{Title: title, Subtitle: strings.Join(subParts, " · "), Body: b.String(), Group: "CloudGrow", Icon: barkHuaweiIcon, Level: level}
-}
-
-func formatNotifyStepLine(line string) string {
-	s := strings.TrimSpace(line)
-	switch {
-	case strings.HasPrefix(s, "✓ "):
-		return "✅ " + strings.TrimPrefix(s, "✓ ")
-	case strings.HasPrefix(s, "⏳ "):
-		return s
-	case strings.HasPrefix(s, "✗ "):
-		return "❌ " + strings.TrimPrefix(s, "✗ ")
-	default:
-		return s
-	}
+	content, _ := buildTaskNotificationContent(n, beanLines, beanTotal, beanAny)
+	return barkPayload{Title: title, Subtitle: strings.Join(subParts, " · "), Body: content, Group: "CloudGrow", Icon: barkHuaweiIcon, Level: level}
 }
 
 func pushEventLabel(event string) string {
@@ -658,6 +877,7 @@ func (s *Server) handlePushPlusGet(w http.ResponseWriter, r *http.Request) {
 		"wecom":      wecomResp,
 		"telegram":   tgResp,
 		"serverchan": serverChanPublicConfig(cfg),
+		"webhook":    webhookPublicConfig(cfg),
 	})
 }
 
@@ -678,12 +898,24 @@ func (s *Server) handlePushPlusSave(w http.ResponseWriter, r *http.Request) {
 		ClearWeCom      bool   `json:"clear_wecom"`
 		ClearTelegram   bool   `json:"clear_telegram"`
 		ClearServerChan bool   `json:"clear_serverchan"`
+		ClearWebhook    bool   `json:"clear_webhook"`
 		ServerChan      *struct {
 			Enabled *bool  `json:"enabled"`
 			SendKey string `json:"sendkey"`
 			Channel string `json:"channel"`
 			NoIP    *bool  `json:"noip"`
 		} `json:"serverchan"`
+		Webhook *struct {
+			Enabled      *bool   `json:"enabled"`
+			URL          string  `json:"url"`
+			Method       string  `json:"method"`
+			ContentType  string  `json:"content_type"`
+			Headers      string  `json:"headers"`
+			ClearHeaders bool    `json:"clear_headers"`
+			BodyTemplate *string `json:"body_template"`
+			Secret       string  `json:"secret"`
+			ClearSecret  bool    `json:"clear_secret"`
+		} `json:"webhook"`
 		Enabled         *bool   `json:"enabled"`
 		BarkKey         string  `json:"bark_key"`
 		BarkServer      string  `json:"bark_server"`
@@ -776,6 +1008,66 @@ func (s *Server) handlePushPlusSave(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ClearServerChan {
 		cfg.ServerChan = nil
+	}
+	if req.ClearWebhook {
+		cfg.Webhook = nil
+	}
+	if req.Webhook != nil {
+		if cfg.Webhook == nil {
+			cfg.Webhook = &webhookConfig{}
+		}
+		if rawURL := strings.TrimSpace(req.Webhook.URL); rawURL != "" {
+			validURL, err := validateWebhookEndpointURL(rawURL)
+			if err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()})
+				return
+			}
+			cfg.Webhook.URL = validURL
+		}
+		if req.Webhook.Method != "" || cfg.Webhook.Method == "" {
+			method, err := normalizeWebhookMethod(req.Webhook.Method)
+			if err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()})
+				return
+			}
+			cfg.Webhook.Method = method
+		}
+		if req.Webhook.ContentType != "" || cfg.Webhook.ContentType == "" {
+			ct, err := normalizeWebhookContentType(req.Webhook.ContentType)
+			if err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()})
+				return
+			}
+			cfg.Webhook.ContentType = ct
+		}
+		if req.Webhook.ClearHeaders {
+			cfg.Webhook.Headers = ""
+		} else if hdrs := strings.TrimSpace(req.Webhook.Headers); hdrs != "" {
+			if _, err := parseWebhookHeaders(hdrs); err != nil {
+				writeJSON(w, map[string]any{"error": err.Error()})
+				return
+			}
+			cfg.Webhook.Headers = hdrs
+		}
+		if req.Webhook.BodyTemplate != nil {
+			cfg.Webhook.BodyTemplate = strings.TrimSpace(*req.Webhook.BodyTemplate)
+		}
+		if err := validateWebhookBodyTemplate(cfg.Webhook.Method, cfg.Webhook.ContentType, cfg.Webhook.BodyTemplate); err != nil {
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		if req.Webhook.ClearSecret {
+			cfg.Webhook.Secret = ""
+		} else if sec := strings.TrimSpace(req.Webhook.Secret); sec != "" {
+			cfg.Webhook.Secret = sec
+		}
+		if req.Webhook.Enabled != nil {
+			cfg.Webhook.Enabled = *req.Webhook.Enabled
+		}
+		if cfg.Webhook.Enabled && strings.TrimSpace(cfg.Webhook.URL) == "" {
+			writeJSON(w, map[string]any{"error": "请先填写通用 Webhook 地址再启用"})
+			return
+		}
 	}
 	if req.ServerChan != nil {
 		if cfg.ServerChan == nil {
@@ -1028,6 +1320,20 @@ func (s *Server) handlePushPlusTest(w http.ResponseWriter, r *http.Request) {
 	nowStr := time.Now().Format("2006-01-02 15:04:05")
 
 	switch req.Channel {
+	case "webhook":
+		if !cfg.webhookConfigured() {
+			writeJSON(w, map[string]any{"error": "请先填写并保存通用 Webhook 地址"})
+			return
+		}
+		title := "CloudGrow · Webhook 测试推送"
+		content := fmt.Sprintf("这是一条测试消息。\n发送时间：%s\n通用 Webhook 推送通道配置正确。", nowStr)
+		if err := sendWebhook(cfg.Webhook, "测试推送", title, content, false); err != nil {
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		svcLog("[推送] Webhook 测试推送发送成功")
+		writeJSON(w, map[string]any{"ok": true, "msg": "Webhook 测试推送已发送，请查看接收端"})
+		return
 	case "serverchan":
 		if !cfg.serverChanConfigured() {
 			writeJSON(w, map[string]any{"error": "请先填写并保存 Server酱 SendKey"})
@@ -1154,6 +1460,13 @@ func (s *Server) handlePushPlusTest(w http.ResponseWriter, r *http.Request) {
 
 	// Default: test whichever configured channel(s) exist
 	var sentAny bool
+	if cfg.webhookConfigured() {
+		if err := sendWebhook(cfg.Webhook, "测试推送", "CloudGrow · 测试推送", "发送时间："+nowStr, false); err != nil {
+			writeJSON(w, map[string]any{"error": err.Error()})
+			return
+		}
+		sentAny = true
+	}
 	if cfg.serverChanConfigured() {
 		if err := sendServerChan(cfg.ServerChan, "CloudGrow · 测试推送", "发送时间："+nowStr); err != nil {
 			writeJSON(w, map[string]any{"error": err.Error()})

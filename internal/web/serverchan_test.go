@@ -34,7 +34,7 @@ func TestServerChanDeliveryAndRedaction(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
-		if payload["title"] != "测试" || payload["desp"] != "正文" || payload["channel"] != cfg.Channel || payload["noip"] != float64(1) {
+		if payload["title"] != "测试" || payload["desp"] != "**测试**\n\n正文" || payload["channel"] != cfg.Channel || payload["noip"] != float64(1) {
 			t.Fatalf("bad payload: %+v", payload)
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"code":0}`))}, nil

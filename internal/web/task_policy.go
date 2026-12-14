@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -31,8 +32,9 @@ func (s *Server) handleTaskPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req struct {
-			ID      string                     `json:"id"`
-			Enabled map[string]json.RawMessage `json:"enabled"`
+			ID       string                     `json:"id"`
+			ApplyAll bool                       `json:"apply_all"`
+			Enabled  map[string]json.RawMessage `json:"enabled"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
 		decoder.DisallowUnknownFields()
@@ -45,13 +47,13 @@ func (s *Server) handleTaskPolicy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.ID = strings.TrimSpace(req.ID)
-		if req.ID == "" {
+		if !req.ApplyAll && req.ID == "" {
 			writeJSON(w, map[string]any{"error": "缺少账号 ID"})
 			return
 		}
 		definitions := account.TaskDefinitions()
 		if len(req.Enabled) != len(definitions) {
-			writeJSON(w, map[string]any{"error": "必须提供全部 10 项任务的布尔开关"})
+			writeJSON(w, map[string]any{"error": fmt.Sprintf("必须提供全部 %d 项任务的布尔开关", len(definitions))})
 			return
 		}
 		policy := make(map[string]bool, len(definitions))
@@ -59,7 +61,7 @@ func (s *Server) handleTaskPolicy(w http.ResponseWriter, r *http.Request) {
 			raw, exists := req.Enabled[task.Key]
 			value := bytes.TrimSpace(raw)
 			if !exists || (!bytes.Equal(value, []byte("true")) && !bytes.Equal(value, []byte("false"))) {
-				writeJSON(w, map[string]any{"error": "必须提供全部 10 项已知任务的布尔开关"})
+				writeJSON(w, map[string]any{"error": fmt.Sprintf("必须提供全部 %d 项已知任务的布尔开关", len(definitions))})
 				return
 			}
 			policy[task.Key] = bytes.Equal(value, []byte("true"))
@@ -74,47 +76,80 @@ func (s *Server) handleTaskPolicy(w http.ResponseWriter, r *http.Request) {
 		s.jobMu.Lock()
 		busy := false
 		for _, job := range s.jobs {
-			if job.Running && (job.Account == req.ID || job.Account == batchAllID) {
+			if !job.Running {
+				continue
+			}
+			if req.ApplyAll || job.Account == req.ID || job.Account == batchAllID {
 				busy = true
 				break
 			}
 		}
 		s.jobMu.Unlock()
 		if busy {
-			writeJSON(w, map[string]any{"error": "该账号有任务正在运行或排队，请完成后再保存配置"})
+			if req.ApplyAll {
+				writeJSON(w, map[string]any{"error": "当前有任务正在运行或排队，请完成后再批量应用配置"})
+			} else {
+				writeJSON(w, map[string]any{"error": "该账号有任务正在运行或排队，请完成后再保存配置"})
+			}
 			return
 		}
-		current, exists := s.store.Get(req.ID)
-		if !exists {
-			writeJSON(w, map[string]any{"error": "账号不存在"})
-			return
+		var targets []account.Account
+		if req.ApplyAll {
+			targets = s.store.List()
+			if len(targets) == 0 {
+				writeJSON(w, map[string]any{"error": "暂无账号可应用配置"})
+				return
+			}
+		} else {
+			current, exists := s.store.Get(req.ID)
+			if !exists {
+				writeJSON(w, map[string]any{"error": "账号不存在"})
+				return
+			}
+			targets = []account.Account{*current}
 		}
-		guard := loadCycleGuard(cycleGuardPath(s, req.ID))
-		changed := false
-		for _, definition := range definitions {
-			if current.TaskEnabled(definition.Key) != policy[definition.Key] {
-				if definition.Cycle == "weekly" {
-					guard.WeeklyAttemptDay = ""
-					guard.WeeklyDoneISOWeek = ""
-					changed = true
-				}
-				if definition.Cycle == "monthly" {
-					guard.MonthlyAttemptDay = ""
-					changed = true
+		appliedIDs := make([]string, 0, len(targets))
+		for _, current := range targets {
+			guard := loadCycleGuard(cycleGuardPath(s, current.ID))
+			changed := false
+			for _, definition := range definitions {
+				if current.TaskEnabled(definition.Key) != policy[definition.Key] {
+					if definition.Cycle == "weekly" {
+						guard.WeeklyAttemptDay = ""
+						guard.WeeklyDoneISOWeek = ""
+						changed = true
+					}
+					if definition.Cycle == "monthly" {
+						guard.MonthlyAttemptDay = ""
+						changed = true
+					}
 				}
 			}
+			if changed && saveCycleGuard(cycleGuardPath(s, current.ID), guard) != nil {
+				writeJSON(w, map[string]any{"error": "任务策略保存失败，请稍后重试"})
+				return
+			}
+			if err := s.store.SetTaskPolicy(current.ID, policy); err != nil {
+				writeJSON(w, map[string]any{"error": "任务策略保存失败，请稍后重试"})
+				return
+			}
+			s.teleMu.Lock()
+			delete(s.stepCache, current.ID)
+			s.teleMu.Unlock()
+			appliedIDs = append(appliedIDs, current.ID)
 		}
-		if changed && saveCycleGuard(cycleGuardPath(s, req.ID), guard) != nil {
-			writeJSON(w, map[string]any{"error": "任务策略保存失败，请稍后重试"})
+		if req.ApplyAll {
+			writeJSON(w, map[string]any{
+				"ok":            true,
+				"id":            req.ID,
+				"apply_all":     true,
+				"applied_count": len(appliedIDs),
+				"applied_ids":   appliedIDs,
+				"tasks":         definitions,
+				"enabled":       policy,
+			})
 			return
 		}
-		if err := s.store.SetTaskPolicy(req.ID, policy); err != nil {
-			writeJSON(w, map[string]any{"error": "任务策略保存失败，请稍后重试"})
-			return
-		}
-		s.teleMu.Lock()
-		delete(s.stepCache, req.ID)
-		s.teleMu.Unlock()
 		writeJSON(w, map[string]any{"ok": true, "id": req.ID, "tasks": definitions, "enabled": policy})
 	default:
 		w.Header().Set("Allow", "GET, POST")

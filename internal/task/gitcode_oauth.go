@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/playwright-community/playwright-go"
@@ -44,6 +45,34 @@ func extractOAuthCallbackParams(rawURL string) (code, state, pathAndQuery string
 	return code, state, pathAndQuery
 }
 
+func isGitCodeOAuthLoginURL(rawURL string) bool {
+	low := strings.ToLower(strings.TrimSpace(rawURL))
+	return strings.Contains(low, "gitcode.com/login") || strings.Contains(low, "atomgit.com/login")
+}
+
+func isRetryableOAuthNavErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, kw := range []string{
+		"err_connection_closed",
+		"err_connection_reset",
+		"err_connection_timed_out",
+		"err_timed_out",
+		"err_empty_response",
+		"err_http2_protocol_error",
+		"err_socket_not_connected",
+		"err_aborted",
+		"timeout",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // runGitCodeOAuthAuthorize opens GitCode's OAuth authorize URL using the account's saved
 // gitcode_state.json, automatically clicks authorize if prompted, and captures the callback code/state.
 func runGitCodeOAuthAuthorize(stateDir, authorizeURL string, headless bool) (*gitCodeOAuthResult, error) {
@@ -72,13 +101,16 @@ func runGitCodeOAuthAuthorize(stateDir, authorizeURL string, headless bool) (*gi
 		return nil, err
 	}
 
+	var mu sync.Mutex
 	out := &gitCodeOAuthResult{}
-	page.On("request", func(r playwright.Request) {
-		u := r.URL()
+	recordCallback := func(u string) {
 		if !strings.Contains(u, "/oauth/gitcode/callback") {
 			return
 		}
-		if c, st, pq := extractOAuthCallbackParams(u); c != "" || out.CallbackPath == "" {
+		c, st, pq := extractOAuthCallbackParams(u)
+		mu.Lock()
+		defer mu.Unlock()
+		if c != "" || out.CallbackPath == "" {
 			if c != "" {
 				out.Code = c
 			}
@@ -89,105 +121,98 @@ func runGitCodeOAuthAuthorize(stateDir, authorizeURL string, headless bool) (*gi
 				out.CallbackPath = pq
 			}
 		}
+	}
+	hasCode := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return out.Code != ""
+	}
+	page.On("request", func(r playwright.Request) {
+		recordCallback(r.URL())
 	})
 
-	if _, err := page.Goto(authorizeURL, playwright.PageGotoOptions{
-		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-		Timeout:   playwright.Float(60000),
-	}); err != nil {
-		return nil, fmt.Errorf("打开 GitCode 授权页失败: %w", err)
-	}
-
-	// Wait briefly for SPA/redirect settlement; bail early if redirected to GitCode login page.
-	for i := 0; i < 12; i++ {
-		u := page.URL()
-		if strings.Contains(u, "/oauth/gitcode/callback") {
-			if c, st, pq := extractOAuthCallbackParams(u); c != "" {
-				out.Code = c
-				if st != "" {
-					out.State = st
-				}
-				out.CallbackPath = pq
-			}
+	var gotoErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 2 * time.Second)
 		}
-		if out.Code != "" {
+		_, gotoErr = page.Goto(authorizeURL, playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+			Timeout:   playwright.Float(60000),
+		})
+		if gotoErr == nil || hasCode() {
+			gotoErr = nil
 			break
 		}
-		if strings.Contains(strings.ToLower(u), "gitcode.com/login") {
-			return nil, errGitCodeOAuthNeedLogin
+		if !isRetryableOAuthNavErr(gotoErr) {
+			break
 		}
-		page.WaitForTimeout(500)
+	}
+	if gotoErr != nil {
+		return nil, fmt.Errorf("打开 GitCode 授权页失败: %w", gotoErr)
 	}
 
-	if out.Code == "" {
-		// Poll briefly for SPA authorize button to render and click it.
-		for wait := 0; wait < 10 && out.Code == "" && !out.Clicked; wait++ {
-			if strings.Contains(strings.ToLower(page.URL()), "gitcode.com/login") {
-				return nil, errGitCodeOAuthNeedLogin
-			}
-			for _, label := range []string{"同意授权", "确认授权", "授权并登录", "授权", "Authorize", "允许"} {
-				for _, sel := range []string{
-					`button:has-text("%s")`,
-					`.btn:has-text("%s")`,
-					`a:has-text("%s")`,
-				} {
-					loc := page.Locator(fmt.Sprintf(sel, label))
-					if n, _ := loc.Count(); n == 0 {
-						continue
-					}
-					if vis, _ := loc.First().IsVisible(); !vis {
-						continue
-					}
-					if err := loc.First().Click(playwright.LocatorClickOptions{
-						Timeout: playwright.Float(6000),
-					}); err == nil {
-						out.Clicked = true
-						fmt.Printf("[*] 点击 GitCode OAuth 授权按钮：%s\n", label)
-						break
-					}
+	// 统一快轮询：不再先盲等 6 秒再找按钮；按钮一渲染就立刻点击，拿到 code 后立刻收尾。
+	tryClickAuthorizeJS := `() => {
+		const labels = ['同意授权', '确认授权', '授权并登录', '授权', 'Authorize', '允许'];
+		const nodes = document.querySelectorAll('button, a, .btn, [role="button"], input[type="submit"]');
+		for (const label of labels) {
+			for (const el of nodes) {
+				if (el.disabled) continue;
+				const st = window.getComputedStyle(el);
+				if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+				const r = el.getBoundingClientRect();
+				if (r.width < 20 || r.height < 14) continue;
+				const txt = (el.innerText || el.value || '').trim();
+				if (!txt) continue;
+				if (txt === label || (txt.length <= 16 && txt.includes(label))) {
+					el.scrollIntoView({block: 'center'});
+					el.click();
+					return label;
 				}
-				if out.Clicked {
-					break
-				}
-			}
-			if !out.Clicked {
-				page.WaitForTimeout(800)
 			}
 		}
-	}
+		return '';
+	}`
 
 	deadline := time.Now().Add(35 * time.Second)
 	for time.Now().Before(deadline) {
 		u := page.URL()
-		if strings.Contains(u, "/oauth/gitcode/callback") {
-			if c, st, pq := extractOAuthCallbackParams(u); c != "" {
-				out.Code = c
-				if st != "" {
-					out.State = st
-				}
-				out.CallbackPath = pq
-			}
-		}
-		if out.Code != "" {
-			// Give callback page 1.5s to finish server/XHR handoff if it runs in browser.
-			page.WaitForTimeout(1500)
+		recordCallback(u)
+		if hasCode() {
+			// 短暂留 300ms 让浏览器完成收尾即可，业务方会自行 POST callback
+			page.WaitForTimeout(300)
 			break
 		}
-		if strings.Contains(strings.ToLower(u), "gitcode.com/login") {
+		if isGitCodeOAuthLoginURL(u) {
 			return nil, errGitCodeOAuthNeedLogin
 		}
-		page.WaitForTimeout(800)
+		if !out.Clicked {
+			if v, err := page.Evaluate(tryClickAuthorizeJS); err == nil {
+				if label, _ := v.(string); label != "" {
+					out.Clicked = true
+					fmt.Printf("[*] 点击 GitCode OAuth 授权按钮：%s\n", label)
+				}
+			}
+		}
+		page.WaitForTimeout(250)
 	}
 
-	out.FinalURL = page.URL()
+	finalURL := page.URL()
+	mu.Lock()
+	out.FinalURL = finalURL
 	if out.State == "" {
 		if _, fallbackState, _ := extractOAuthCallbackParams(authorizeURL); fallbackState != "" {
 			out.State = fallbackState
 		}
 	}
-	if out.Code == "" {
+	missingCode := out.Code == ""
+	mu.Unlock()
+	if missingCode {
 		body, _ := page.Locator("body").InnerText()
+		mu.Lock()
 		out.PageSnippet = harmonyClip(body)
+		mu.Unlock()
 	}
 	return out, nil
 }

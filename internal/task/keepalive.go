@@ -752,6 +752,8 @@ var cookieHosts = []string{
 	"developer.huaweicloud.com",
 	"bbs.huaweicloud.com",
 	"id1.cloud.huawei.com",
+	"id5.cloud.huawei.com",
+	"id7.cloud.huawei.com",
 	"auth.huaweicloud.com",
 	"console.huaweicloud.com",
 	"portal.huaweicloud.com",

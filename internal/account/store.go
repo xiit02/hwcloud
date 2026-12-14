@@ -1,6 +1,7 @@
 package account
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,9 +18,10 @@ import (
 
 // Account 描述一个华为云账号的配置与状态。
 type Account struct {
-	ID       string `json:"id"` // 目录名，通常是手机号
-	Phone    string `json:"phone"`
-	Password string `json:"password,omitempty"` // 明文存储，仅本机使用
+	ID           string `json:"id"` // 每个 CloudGrow 华为账号的独立目录标识
+	Phone        string `json:"phone"`
+	LoginAccount string `json:"login_account,omitempty"`
+	Password     string `json:"password,omitempty"` // 明文存储，仅本机使用
 
 	// Remark 是用户自定义的备注，用来区分多个账号。
 	//
@@ -201,41 +203,117 @@ func (s *Store) Get(id string) (*Account, bool) {
 	return nil, false
 }
 
-// Add 新增账号。
 func (s *Store) Add(phone, password string) (*Account, error) {
-	// 兜底清洗：即使调用方漏了，也别把带不可见字符的凭据存进来。
-	// 存进去之后每次登录都会失败，而界面上看不出任何异常。
+	return s.addHuaweiAccount(phone, "", password, "", true)
+}
+
+func (s *Store) AddHuaweiAccount(phone, loginAccount, password, username string) (*Account, error) {
+	return s.addHuaweiAccount(phone, loginAccount, password, username, false)
+}
+
+func (s *Store) addHuaweiAccount(phone, loginAccount, password, username string, legacy bool) (*Account, error) {
 	phone = textutil.CleanPhone(phone)
+	loginAccount = strings.TrimSpace(loginAccount)
 	password = textutil.CleanPassword(password)
+	username = strings.TrimSpace(username)
 	if phone == "" {
 		return nil, fmt.Errorf("账号不能为空")
+	}
+	if loginAccount == "" {
+		loginAccount = phone
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for _, a := range s.list {
-		if a.Phone == phone {
-			// 已存在则更新密码
-			a.Password = password
-			return a, s.persistLocked(a)
+	var matched *Account
+	if legacy {
+		matches := 0
+		for _, a := range s.list {
+			if a.Phone == phone {
+				if a.ID == sanitize(phone) {
+					matched = a
+					matches = 1
+					break
+				}
+				matched = a
+				matches++
+			}
+		}
+		if matches > 1 {
+			return nil, fmt.Errorf("同手机号存在多个账号，请提供唯一的华为云登录名")
+		}
+	} else {
+		for _, a := range s.list {
+			storedLogin := a.LoginAccount
+			if storedLogin == "" {
+				storedLogin = a.Phone
+			}
+			if a.Phone == phone && storedLogin == loginAccount {
+				matched = a
+				break
+			}
 		}
 	}
+	if matched != nil {
+		if username != "" && matched.Username != "" && matched.Username != username {
+			return nil, fmt.Errorf("登录身份与已保存账号不一致，未覆盖账号凭据")
+		}
+		updated := *matched
+		updated.Password = password
+		if !legacy {
+			updated.LoginAccount = loginAccount
+		}
+		if username != "" {
+			updated.Username = username
+		}
+		if err := s.persistLocked(&updated); err != nil {
+			return nil, err
+		}
+		*matched = updated
+		return matched, nil
+	}
 
-	a := &Account{
-		ID:       sanitize(phone),
-		Phone:    phone,
-		Password: password,
+	id := sanitize(phone)
+	if id != phone || strings.HasPrefix(strings.ToLower(id), "_login_staging") || s.accountPathOccupiedLocked(id) || invalidAccountID(id) {
+		sum := sha256.Sum256([]byte(phone + "\x00" + loginAccount))
+		id = fmt.Sprintf("cg_%x", sum[:16])
+		if s.accountPathOccupiedLocked(id) {
+			return nil, fmt.Errorf("账号目录已存在，未覆盖现有会话")
+		}
+	}
+	a := &Account{ID: id, Phone: phone, Password: password, Username: username}
+	if !legacy {
+		a.LoginAccount = loginAccount
+	}
+	if err := s.initAccountDir(a.ID); err != nil {
+		return nil, err
+	}
+	if err := s.persistLocked(a); err != nil {
+		return nil, err
 	}
 	s.list = append(s.list, a)
 	sort.Slice(s.list, func(i, j int) bool { return s.list[i].ID < s.list[j].ID })
+	return a, nil
+}
 
-	// 初始化账号目录，并把全局的浏览器指纹复制过去。
-	// fp / hwmeta 是浏览器级标识，所有账号可以共用同一份。
-	if err := s.initAccountDir(a.ID); err != nil {
-		return a, err
+func invalidAccountID(id string) bool {
+	if id == "" || id == "." || strings.ContainsAny(id, "\x00\r\n\t") {
+		return true
 	}
-	return a, s.persistLocked(a)
+	name := strings.ToUpper(strings.SplitN(id, ".", 2)[0])
+	return name == "CON" || name == "PRN" || name == "AUX" || name == "NUL" ||
+		(len(name) == 4 && (strings.HasPrefix(name, "COM") || strings.HasPrefix(name, "LPT")) && name[3] >= '1' && name[3] <= '9')
+}
+
+func (s *Store) accountPathOccupiedLocked(id string) bool {
+	for _, a := range s.list {
+		if strings.EqualFold(sanitize(a.ID), id) {
+			return true
+		}
+	}
+	_, err := os.Stat(filepath.Join(s.dir, id))
+	return err == nil || !os.IsNotExist(err)
 }
 
 // initAccountDir 创建账号目录结构，并复制共享的浏览器指纹。

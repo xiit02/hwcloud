@@ -33,7 +33,7 @@ var (
 
 	logTagRe  = regexp.MustCompile(`^\[([^\]]+)\]\s*(.*)$`)
 	rawTsRe   = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]\s*(.*)$`)
-	zeroFailR = regexp.MustCompile(`失败\s*[:：]?\s*0($|[^0-9])`)
+	zeroFailR = regexp.MustCompile(`(?:失败\s*[:：]?\s*0|失败账号\s*0)($|[^0-9])`)
 )
 
 func classifyLog(tag, msg string) string {

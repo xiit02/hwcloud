@@ -15,15 +15,15 @@ function run(tag, custom='') {
   return result;
 }
 try {
-  assert(fs.readFileSync(path.join(root,'internal/web/overview.go'),'utf8').includes('"3.2.5"'));
-  assert(fs.readFileSync(path.join(root,'internal/web/static/index.html'),'utf8').includes('>v3.2.5<'));
-  assert.equal(run('v3.2.5').status,0);
+  assert(fs.readFileSync(path.join(root,'internal/web/overview.go'),'utf8').includes('"3.2.6"'));
+  assert(fs.readFileSync(path.join(root,'internal/web/static/index.html'),'utf8').includes('>v3.2.6<'));
+  assert.equal(run('v3.2.6').status,0);
   const latest = fs.readFileSync(out,'utf8');
-  assert(latest.includes('v3.2.5/cloudgrow-win-amd64.zip'));
-  assert(latest.includes('ghcr.io/example/project:3.2.5'));
-  assert(latest.includes('/compare/v3.2.3...v3.2.5'));
-  assert(latest.includes('按账号选择任务'));
-  assert(latest.includes('码道活动积分'));
+  assert(latest.includes('v3.2.6/cloudgrow-win-amd64.zip'));
+  assert(latest.includes('ghcr.io/example/project:3.2.6'));
+  assert(latest.includes('/compare/v3.2.5...v3.2.6'));
+  assert(latest.includes('通用 Webhook'));
+  assert(latest.includes('应用到全部账号'));
   assert(latest.includes('### Windows 桌面 / 云电脑'));
   assert(!/<\/?(?:details|summary)\b/i.test(latest));
   assert.equal(run('v3.2.2').status,0);

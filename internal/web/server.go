@@ -130,20 +130,22 @@ type jobState struct {
 
 // batchAcctResult 是批量任务中单个账号的执行结果快照（同时供推送层渲染明细）。
 type batchAcctResult struct {
-	ID     string   `json:"id"`
-	Remark string   `json:"remark,omitempty"`
-	OK     bool     `json:"ok"`
-	Msg    string   `json:"msg"`
-	Steps  []string `json:"steps,omitempty"`
+	ID        string           `json:"id"`
+	Remark    string           `json:"remark,omitempty"`
+	OK        bool             `json:"ok"`
+	Msg       string           `json:"msg"`
+	Steps     []string         `json:"steps,omitempty"`
+	TaskSteps []map[string]any `json:"task_steps,omitempty"`
 }
 
 // pendingAccount 是「待定账号」：密码已验证通过，但登录流程还没走完。
 // 只有登录成功后才真正写进 store，失败就丢掉，列表里不会出现。
 type pendingAccount struct {
-	Phone    string
-	Password string
-	Username string
-	Created  time.Time
+	Phone        string
+	LoginAccount string
+	Password     string
+	Username     string
+	Created      time.Time
 }
 
 // NewServer 创建面板服务。
@@ -207,6 +209,25 @@ func (s *Server) pendingDrop(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.pending, id)
+}
+
+func (s *Server) completePendingLogin(id, username string) (string, error) {
+	p, ok := s.pendingGet(id)
+	if !ok {
+		return id, nil
+	}
+	a, err := s.store.AddHuaweiAccount(p.Phone, p.LoginAccount, p.Password, username)
+	if err != nil {
+		return "", err
+	}
+	if err := task.SyncStateDir(filepath.Join(s.store.AccountDir(id), "state"), filepath.Join(s.store.AccountDir(a.ID), "state")); err != nil {
+		return "", err
+	}
+	s.pendingDrop(id)
+	if id != a.ID && strings.HasPrefix(id, "_login_staging_") {
+		_ = os.Remove(s.store.AccountDir(id))
+	}
+	return a.ID, nil
 }
 
 // Start 启动 HTTP 服务。
@@ -673,8 +694,9 @@ func (s *Server) probeAccountFull(id string) (bool, string, float64, int) {
 }
 
 type addReq struct {
-	Phone    string `json:"phone"`
-	Password string `json:"password"`
+	Phone        string `json:"phone"`
+	LoginAccount string `json:"login_account"`
+	Password     string `json:"password"`
 }
 
 // handleAddAccount 校验账号密码，通过后记为「待定账号」。
@@ -695,14 +717,20 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 	// （NBSP、零宽空格、BOM、全角空格），在输入框里看不见，
 	// 但会让「密码正确」变成「账号或密码错误」。
 	req.Phone = textutil.CleanPhone(req.Phone)
+	req.LoginAccount = strings.TrimSpace(req.LoginAccount)
 	req.Password = textutil.CleanPassword(req.Password)
 	if req.Phone == "" || req.Password == "" {
-		writeJSON(w, map[string]any{"error": "账号和密码都不能为空"})
+		writeJSON(w, map[string]any{"error": "手机号和密码都不能为空"})
+		return
+	}
+	if req.LoginAccount == "" {
+		writeJSON(w, map[string]any{"error": "请填写华为云唯一登录名；若与手机号相同也请明确填写，以便隔离同手机号的多个账号"})
 		return
 	}
 
-	// 只建目录（登录过程要往 accounts/<phone>/state 写文件），不入库
-	id, err := s.store.PrepareDir(req.Phone)
+	// 登录凭据用独立 staging 目录，不按手机号与已有账号共用会话文件。
+	stageID := "_login_staging_" + account.SanitizeID(req.LoginAccount)
+	id, err := s.store.PrepareDir(stageID)
 	if err != nil {
 		writeJSON(w, map[string]any{"error": err.Error()})
 		return
@@ -710,7 +738,7 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 
 	// 验密码
 	verify := s.withAccount(id, func() any {
-		res, err := task.VerifyPassword(req.Phone, req.Password)
+		res, err := task.VerifyPassword(req.LoginAccount, req.Password)
 		if err != nil {
 			return map[string]any{"ok": false, "message": err.Error()}
 		}
@@ -739,10 +767,11 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 
 	// 记为待定，等登录成功再入库
 	s.pendingSet(id, pendingAccount{
-		Phone:    req.Phone,
-		Password: req.Password,
-		Username: username,
-		Created:  time.Now(),
+		Phone:        req.Phone,
+		LoginAccount: req.LoginAccount,
+		Password:     req.Password,
+		Username:     username,
+		Created:      time.Now(),
 	})
 
 	writeJSON(w, map[string]any{
@@ -1026,7 +1055,7 @@ func (s *Server) handleAccountLogin(w http.ResponseWriter, r *http.Request) {
 	// 前端可能传来脱敏号码（如 157******41），检测到就用账号记录里的真实号码
 	phone := req.Phone
 	if phone == "" || strings.Contains(phone, "*") {
-		phone = acc.Phone
+		phone = resolveLoginTarget(*acc)
 	}
 	pwd := req.Password
 	if pwd == "" {
@@ -1180,7 +1209,10 @@ func (s *Server) clearLoginCooldown(id string) {
 }
 
 func resolveLoginTarget(acc account.Account) string {
-	if p := strings.TrimSpace(acc.Phone); p != "" && p != "_login_staging" {
+	if loginAccount := strings.TrimSpace(acc.LoginAccount); loginAccount != "" {
+		return loginAccount
+	}
+	if p := strings.TrimSpace(acc.Phone); p != "" && !strings.HasPrefix(p, "_login_staging") {
 		return p
 	}
 	if u := strings.TrimSpace(acc.Username); u != "" {
@@ -1398,92 +1430,149 @@ func (s *Server) tryImportRootState() {
 	svcLog("[auto-import] 已自动导入根目录 state 会话为账号: %s（%s）", detectedID, username)
 }
 
+var (
+	loginHuaweiUser        func(timeoutSec int) (string, error)
+	loginHuaweiUserPrefill = task.LoginHuaweiUserWithPrefill
+)
+
 func (s *Server) handleManualLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", 405)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var req struct {
-		ID         string `json:"id"`
-		Password   string `json:"password"`
-		AutoDetect bool   `json:"auto_detect"`
+		ID           string `json:"id"`
+		Phone        string `json:"phone"`
+		Password     string `json:"password"`
+		AutoDetect   bool   `json:"auto_detect"`
+		LoginAccount string `json:"login_account"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	id := textutil.CleanPhone(req.ID)
-	autoDetect := id == ""
+	id := strings.TrimSpace(req.ID)
+	phone := textutil.CleanPhone(req.Phone)
+	loginAccount := strings.TrimSpace(req.LoginAccount)
+	password := textutil.CleanPassword(req.Password)
 	s.loginMu.Lock()
 	defer s.loginMu.Unlock()
+
 	workID := id
-	if autoDetect {
-		workID = "_login_staging"
-		stagingDir := s.store.AccountDir(workID)
-		_ = os.RemoveAll(stagingDir)
-		if _, err := s.store.PrepareDir(workID); err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": "创建临时登录目录失败: " + err.Error()})
+	stagingDir := ""
+	prefillLogin := loginAccount
+	if prefillLogin == "" {
+		prefillLogin = phone
+	}
+	prefillPass := password
+	if id != "" {
+		acc, ok := s.store.Get(id)
+		if !ok {
+			writeJSON(w, map[string]any{"ok": false, "error": "账号不存在"})
 			return
 		}
-		if len(s.store.List()) == 0 {
-			if data, err := os.ReadFile(filepath.Join(config.Root(), "state", "cookies.json")); err == nil && len(data) > 2 {
-				_ = fsutil.WriteFileAtomic(filepath.Join(stagingDir, "state", "cookies.json"), data, 0o600)
-			}
+		if prefillLogin == "" {
+			prefillLogin = resolveLoginTarget(*acc)
+		}
+		if prefillPass == "" {
+			prefillPass = acc.Password
 		}
 	} else {
+		if phone == "" {
+			phone = loginAccount
+		}
+		if loginAccount == "" {
+			loginAccount = phone
+		}
+		prefillLogin = loginAccount
 		var err error
-		workID, err = s.store.PrepareDir(id)
+		stagingDir, err = os.MkdirTemp(s.store.Dir(), "_login_staging_")
 		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
+			writeJSON(w, map[string]any{"ok": false, "error": "创建独立登录目录失败: " + err.Error()})
 			return
 		}
-		id = workID
+		workID = filepath.Base(stagingDir)
+		if _, err := s.store.PrepareDir(workID); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "创建登录状态目录失败: " + err.Error()})
+			return
+		}
 	}
-	prev := config.AccountID()
-	config.SetAccount(workID)
-	username, err := task.LoginHuaweiUser(1800)
-	config.SetAccount(prev)
-	if err != nil {
-		if autoDetect {
-			_ = os.RemoveAll(s.store.AccountDir(workID))
+
+	var username string
+	var loginErr error
+	s.withAccount(workID, func() any {
+		if loginHuaweiUser != nil {
+			username, loginErr = loginHuaweiUser(1800)
+		} else {
+			username, loginErr = loginHuaweiUserPrefill(1800, prefillLogin, prefillPass)
 		}
-		svcLog("[manual-login] %s 失败: %v", workID, err)
+		return nil
+	})
+	if loginErr != nil {
+		if stagingDir != "" {
+			_ = os.RemoveAll(stagingDir)
+		}
 		stage := "failed"
-		if strings.Contains(err.Error(), "超时") {
+		errMsg := loginErr.Error()
+		if strings.Contains(errMsg, "超时") {
 			stage = "timeout"
+		} else if strings.Contains(errMsg, "账号或密码错误") || strings.Contains(errMsg, "密码错误") || strings.Contains(errMsg, "账号不存在") || strings.Contains(errMsg, "已锁定") {
+			stage = "wrong_password"
 		}
-		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "stage": stage})
+		svcLog("[manual-login] %s 失败: %v", workID, loginErr)
+		writeJSON(w, map[string]any{"ok": false, "error": errMsg, "stage": stage})
 		return
 	}
-	if autoDetect {
-		detected := account.SanitizeID(username)
-		if detected == "" || detected == "未知用户" {
-			detected = "cg_" + time.Now().Format("20060102_150405")
+	if id == "" {
+		if phone == "" {
+			if username == "" || username == "未知用户" {
+				writeJSON(w, map[string]any{"ok": false, "error": "未能识别华为云账号，会话保留在临时目录，请重新登录"})
+				return
+			}
+			for _, existing := range s.store.List() {
+				if existing.Username == username || existing.ID == account.SanitizeID(username) {
+					id = existing.ID
+					break
+				}
+			}
+			if id == "" {
+				phone, loginAccount = username, username
+			}
 		}
-		id = detected
+		if id == "" {
+			acc, err := s.store.AddHuaweiAccount(phone, loginAccount, password, username)
+			if err != nil {
+				writeJSON(w, map[string]any{"ok": false, "error": "登录成功但保存账号失败: " + err.Error()})
+				return
+			}
+			id = acc.ID
+		}
+		if err := task.SyncStateDir(filepath.Join(stagingDir, "state"), filepath.Join(s.store.AccountDir(id), "state")); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "error": "登录成功但保存会话失败: " + err.Error()})
+			return
+		}
+		_ = os.Remove(stagingDir)
 	}
 	now := time.Now().Format("2006-01-02 15:04:05")
-	password := textutil.CleanPassword(req.Password)
-	if _, ok := s.store.Get(id); ok {
-		_ = s.store.Update(id, func(a *account.Account) {
-			a.Trusted = true
-			a.TrustedAt = now
-			if password != "" {
-				a.Password = password
-			}
-		})
-	} else if a, aerr := s.store.Add(id, password); aerr == nil && a != nil {
-		id = a.ID
-		_ = s.store.Update(id, func(a *account.Account) { a.Trusted = true; a.TrustedAt = now })
+	if err := s.store.Update(id, func(a *account.Account) {
+		a.Trusted = true
+		a.TrustedAt = now
+		a.Alive = true
+		a.Username = username
+		if password != "" {
+			a.Password = password
+		}
+	}); err != nil {
+		writeJSON(w, map[string]any{"ok": false, "error": "保存登录状态失败: " + err.Error()})
+		return
 	}
-	if autoDetect {
-		_ = task.SyncStateDir(filepath.Join(s.store.AccountDir(workID), "state"), filepath.Join(s.store.AccountDir(id), "state"))
-		_ = os.RemoveAll(s.store.AccountDir(workID))
-	}
-	s.store.MarkChecked(id, true, username, 0, "")
 	s.markAccountLiveCache(id, username, "Chrome 登录成功", 0)
 	s.setOfflineAlerted(id, false)
 	s.clearLoginCooldown(id)
+	if loginHuaweiUser == nil {
+		warmDir := filepath.Join(s.store.AccountDir(id), "state")
+		go task.WarmAidevSession(warmDir)
+	}
 	svcLog("[manual-login] %s 登录成功：%s", id, username)
 	writeJSON(w, map[string]any{"ok": true, "id": id, "username": username})
 }
@@ -1508,8 +1597,8 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	id := textutil.CleanPhone(req.ID)
-	loginAccount := textutil.CleanPhone(req.LoginAccount)
+	id := strings.TrimSpace(req.ID)
+	loginAccount := strings.TrimSpace(req.LoginAccount)
 	password := textutil.CleanPassword(req.Password)
 	if id == "" {
 		writeJSON(w, map[string]any{"ok": false, "error": "缺少账号 id"})
@@ -1526,7 +1615,7 @@ func (s *Server) handleSetPassword(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Update(id, func(a *account.Account) {
 		a.Password = password
 		if loginAccount != "" {
-			a.Phone = loginAccount
+			a.LoginAccount = loginAccount
 		}
 	}); err != nil {
 		writeJSON(w, map[string]any{"ok": false, "error": err.Error()})
@@ -1859,18 +1948,21 @@ func (s *Server) notifyJobDone(n *jobNotify) {
 		return
 	}
 
-	status := "成功"
+	summary := buildTaskNotificationSummary(n.Result)
+	status := summary.statusLabel()
 	event := "task_done"
-	partialOK := n.Result != nil && boolOf(n.Result["partial_ok"])
-	if partialOK {
-		status = "部分完成（日常已达标，周/月待补齐）"
+	if resultFailed(n.Result) || summary.Failed > 0 || n.ErrMsg != "" {
 		event = "task_fail"
-	} else if resultFailed(n.Result) || n.ErrMsg != "" {
-		status = "失败"
+		if summary.Failed == 0 {
+			status = "失败"
+		}
+	}
+	if boolOf(n.Result["partial_ok"]) {
+		status = "部分完成（日常已达标，周/月待补齐）"
 		event = "task_fail"
 	}
 	evLabel := pushEventLabel(event)
-	if event == "task_done" && n.Result != nil && boolOf(n.Result["all_skipped"]) {
+	if event == "task_done" && n.Result != nil && boolOf(n.Result["all_skipped"]) && summary.Pending == 0 && summary.Manual == 0 {
 		if s.schedulerV2 == nil || s.schedulerV2.IsSilentOnAllSkipped() {
 			svcLog("[推送] 本轮「%s」全部项均已完成并跳过，静默不重复推送", n.Label)
 			return
@@ -1901,69 +1993,8 @@ func (s *Server) notifyJobDone(n *jobNotify) {
 		return
 	}
 
-	var b strings.Builder
-	// 换行用 LF 常量拼接，不在源码里写转义（外部脚本处理时会吞反斜杠）。
-	b.WriteString(n.Label)
-	b.WriteString(" ")
-	b.WriteString(status)
-	b.WriteString(LF)
-
-	// 逐账号积分：一行一个，最后给总数
-	for _, bl := range beanLines {
-		b.WriteString("  ")
-		b.WriteString(bl.Label)
-		b.WriteString("：")
-		if bl.OK {
-			fmt.Fprintf(&b, "%d", bl.Beans)
-		} else {
-			b.WriteString("—（未知）")
-		}
-		b.WriteString(LF)
-	}
-	if len(beanLines) > 1 && beanAny {
-		if allBeansKnown(beanLines) {
-			fmt.Fprintf(&b, "  合计：%d", beanTotal)
-		} else {
-			fmt.Fprintf(&b, "  已知部分合计：%d（含未知账号）", beanTotal)
-		}
-		b.WriteString(LF)
-	}
-
-	if n.Result != nil {
-		if accts, ok := n.Result["accounts"].([]batchAcctResult); ok && len(accts) == 1 && len(accts[0].Steps) > 0 {
-			b.WriteString("明细：" + LF)
-			for _, stLine := range accts[0].Steps {
-				b.WriteString("  " + stLine + LF)
-			}
-		} else if lines, ok := n.Result["lines"].([]string); ok && len(lines) > 0 {
-			b.WriteString("结果：" + LF)
-			for _, ln := range lines {
-				b.WriteString("  " + ln + LF)
-			}
-		}
-	}
-
-	fmt.Fprintf(&b, "耗时：%s", n.Elapsed.Round(time.Second))
-	b.WriteString(LF)
-	if n.ErrMsg != "" {
-		fmt.Fprintf(&b, "错误：%s", clipStr(n.ErrMsg, 120))
-		b.WriteString(LF)
-	}
-	fmt.Fprintf(&b, "时间：%s", time.Now().Format("01-02 15:04"))
-
-	title := fmt.Sprintf("【CloudGrow】%s 积分 %s", n.Label, status)
-	if beanAny {
-		if len(beanLines) == 1 {
-			title = fmt.Sprintf("【CloudGrow】%s 积分 %d", beanLines[0].Label, beanLines[0].Beans) + "（" + status + "）"
-		} else {
-			if allBeansKnown(beanLines) {
-				title = fmt.Sprintf("【CloudGrow】积分合计 %d（%s %s）", beanTotal, n.Label, status)
-			} else {
-				title = fmt.Sprintf("【CloudGrow】已知部分积分 %d（%s %s）", beanTotal, n.Label, status)
-			}
-		}
-	}
-	bodyText := b.String()
+	bodyText, _ := buildTaskNotificationContent(n, beanLines, beanTotal, beanAny)
+	title := fmt.Sprintf("CloudGrow · %s %s", n.Label, status)
 	if cfg.pushPlusOn() {
 		if err := sendPushPlus(cfg.effectivePushPlusToken(), title, bodyText, cfg.Topic); err != nil {
 			svcLog("[推送] PushPlus 发送失败（%s）：%v", evLabel, err)
@@ -1993,9 +2024,10 @@ func pushWorthyTask(name string) bool {
 
 // beanLine 是推送里「一个账号一行」的数据。
 type beanLine struct {
-	Label string // 备注(手机号) 或 手机号
-	Beans int
-	OK    bool // false 表示取不到积分（离线/接口失败）
+	AccountID string
+	Label     string // 备注(手机号) 或 手机号
+	Beans     int
+	OK        bool // false 表示取不到积分（离线/接口失败）
 }
 
 // pushBeanLines 返回本次任务涉及账号的积分明细。
@@ -2012,7 +2044,7 @@ func (s *Server) pushBeanLines(n *jobNotify) (lines []beanLine, total int, anyOK
 			label = "默认账号"
 		}
 		if beans, ok := s.beansForNotify(n.Account); ok {
-			return []beanLine{{Label: label, Beans: beans, OK: true}}, beans, true
+			return []beanLine{{AccountID: n.Account, Label: label, Beans: beans, OK: true}}, beans, true
 		}
 		return []beanLine{{Label: label, OK: false}}, 0, false
 	}
@@ -2037,11 +2069,11 @@ func (s *Server) pushBeanLines(n *jobNotify) (lines []beanLine, total int, anyOK
 			label = a.Remark
 		}
 		if beans, ok := s.beansForNotify(a.ID); ok {
-			lines = append(lines, beanLine{Label: label, Beans: beans, OK: true})
+			lines = append(lines, beanLine{AccountID: a.ID, Label: label, Beans: beans, OK: true})
 			total += beans
 			anyOK = true
 		} else {
-			lines = append(lines, beanLine{Label: label, OK: false})
+			lines = append(lines, beanLine{AccountID: a.ID, Label: label, OK: false})
 		}
 	}
 	return lines, total, anyOK
@@ -2368,6 +2400,7 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 				ar.OK, _ = res["ok"].(bool)
 				ar.Msg, _ = res["msg"].(string)
 				if steps, ok := res["steps"].([]map[string]any); ok {
+					ar.TaskSteps = steps
 					for _, st := range steps {
 						nm, _ := st["name"].(string)
 						sm, _ := st["msg"].(string)
@@ -2454,7 +2487,7 @@ func (s *Server) startBatchJob(name string) (*jobState, error) {
 
 		failed := len(results) - succeeded
 		partialOnly := failed > 0 && partialCount == failed
-		summary := fmt.Sprintf("成功 %d，失败 %d", succeeded, failed)
+		summary := fmt.Sprintf("账号统计：成功 %d 个，失败 %d 个", succeeded, failed)
 		if partialOnly {
 			summary = fmt.Sprintf("日常全部完成（%d 个账号），顺带周/月补齐待重试", len(results))
 		}
@@ -3579,9 +3612,12 @@ func (s *Server) handleCsc(w http.ResponseWriter, r *http.Request) {
 	// 优先用待定账号，其次用已入库账号
 	var phone, password string
 	if p, ok := s.pendingGet(id); ok {
-		phone, password = p.Phone, p.Password
+		phone, password = p.LoginAccount, p.Password
+		if phone == "" {
+			phone = p.Phone
+		}
 	} else if acc, ok := s.store.Get(id); ok {
-		phone, password = acc.Phone, acc.Password
+		phone, password = resolveLoginTarget(*acc), acc.Password
 	} else {
 		writeJSON(w, map[string]any{"error": "账号不存在"})
 		return
@@ -3662,12 +3698,12 @@ func (s *Server) handleCscSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.Stage == "done" {
 		// 登录成功：如果这是待定账号，现在才真正入库
-		if p, ok := s.pendingGet(req.ID); ok {
-			if a, err := s.store.Add(p.Phone, p.Password); err == nil {
-				_ = a
-			}
-			s.pendingDrop(req.ID)
+		id, err := s.completePendingLogin(req.ID, res.Username)
+		if err != nil {
+			writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"error": "保存登录会话失败: " + err.Error()})
+			return
 		}
+		req.ID = id
 		s.store.MarkChecked(req.ID, true, res.Username, 0, "")
 		_ = s.store.Update(req.ID, func(a *account.Account) {
 			a.Trusted = true
@@ -4041,7 +4077,7 @@ func (s *Server) handleCamoufoxLogout(w http.ResponseWriter, r *http.Request) {
 	phone := req.Phone
 	if phone == "" && req.ID != "" {
 		if acc, ok := s.store.Get(req.ID); ok {
-			phone = acc.Phone
+			phone = resolveLoginTarget(*acc)
 		}
 	}
 	if phone == "" {
@@ -4085,9 +4121,12 @@ func (s *Server) handleCamoufoxLogin(w http.ResponseWriter, r *http.Request) {
 	// 账号来源：待定账号优先，其次已入库账号，最后用请求里直接给的
 	var phone, password string
 	if p, ok := s.pendingGet(req.ID); ok {
-		phone, password = p.Phone, p.Password
+		phone, password = p.LoginAccount, p.Password
+		if phone == "" {
+			phone = p.Phone
+		}
 	} else if acc, ok := s.store.Get(req.ID); ok {
-		phone, password = acc.Phone, acc.Password
+		phone, password = resolveLoginTarget(*acc), acc.Password
 	}
 	if req.Phone != "" {
 		phone = req.Phone
@@ -4180,11 +4219,12 @@ func (s *Server) handleCamoufoxLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 待定账号这时才真正入库
-	if p, ok := s.pendingGet(req.ID); ok {
-		if _, err := s.store.Add(p.Phone, p.Password); err == nil {
-			s.pendingDrop(req.ID)
-		}
+	id, completeErr := s.completePendingLogin(req.ID, "")
+	if completeErr != nil {
+		writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"error": "保存登录会话失败: " + completeErr.Error()})
+		return
 	}
+	req.ID = id
 	// 用户名必须从会话里取，不能写手机号。
 	//
 	// 早先这里写的是 phone，于是 account.json 里 username 变成
@@ -4353,7 +4393,7 @@ func (s *Server) autoLoginLocked(id, reason string) (bool, string) {
 	target := resolveLoginTarget(*acc)
 	for i := 0; i < 20; i++ {
 		if s.withAccountTry(id, func() any {
-			cres, cerr = task.ChromePasswordLogin(target, acc.Password, true)
+			cres, cerr = task.ChromePasswordLogin(target, acc.Password, true, acc.Username)
 			return nil
 		}) {
 			ran = true
@@ -4690,14 +4730,7 @@ func RunBatchForCLI(name string) (result map[string]any) {
 		return map[string]any{"error": "没有账号"}
 	}
 
-	type acctResult struct {
-		ID     string   `json:"id"`
-		Remark string   `json:"remark,omitempty"`
-		OK     bool     `json:"ok"`
-		Msg    string   `json:"msg"`
-		Steps  []string `json:"steps,omitempty"`
-	}
-	results := make([]acctResult, 0, len(list))
+	results := make([]batchAcctResult, 0, len(list))
 	succeeded := 0
 
 	for i, acc := range list {
@@ -4707,7 +4740,7 @@ func RunBatchForCLI(name string) (result map[string]any) {
 		}
 		svcLog("[batch-cli] [%d/%d] %s 执行中…", i+1, len(list), label)
 
-		ar := acctResult{ID: acc.ID, Remark: acc.Remark}
+		ar := batchAcctResult{ID: acc.ID, Remark: acc.Remark}
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -4776,6 +4809,7 @@ func RunBatchForCLI(name string) (result map[string]any) {
 			ar.OK, _ = res["ok"].(bool)
 			ar.Msg, _ = res["msg"].(string)
 			if steps, ok := res["steps"].([]map[string]any); ok {
+				ar.TaskSteps = steps
 				for _, st := range steps {
 					nm, _ := st["name"].(string)
 					sm, _ := st["msg"].(string)
@@ -4813,7 +4847,7 @@ func RunBatchForCLI(name string) (result map[string]any) {
 
 	return map[string]any{
 		"ok":       succeeded == len(results),
-		"msg":      fmt.Sprintf("全部账号 · %s：成功 %d，失败 %d", taskLabel(name), succeeded, len(results)-succeeded),
+		"msg":      fmt.Sprintf("全部账号 · %s：全部成功账号 %d，部分失败账号 %d", taskLabel(name), succeeded, len(results)-succeeded),
 		"accounts": results,
 	}
 }
@@ -5292,7 +5326,18 @@ issueStep:
 			steps = append(steps, map[string]any{"name": "Star仓库", "ok": true, "msg": "本周已完成，跳过"})
 		} else {
 			svcLog("[周常] [%d/%d] Star 代码仓…", idx, totalWeekly)
-			if res, err := task.StarRepo(false); err != nil {
+			res, err := task.StarRepo(false)
+			if err != nil && looksLikeSessionExpired(err) {
+				if acc, ok := s.store.Get(acctID); ok && acc.GitCodeUser != "" && acc.GitCodePass != "" {
+					svcLog("[周常]   Star 代码仓会话异常（%v），尝试 GitCode 自动重登…", err)
+					if _, lerr := task.LoginGitCodeAuto(acc.GitCodeUser, acc.GitCodePass, 180); lerr != nil {
+						err = fmt.Errorf("Star 失败(%v)，GitCode 自动重登也失败: %v", err, lerr)
+					} else {
+						res, err = task.StarRepo(false)
+					}
+				}
+			}
+			if err != nil {
 				svcLog("[周常]   ✗ Star 代码仓失败：%v", err)
 				steps = append(steps, map[string]any{"name": "Star仓库", "ok": false, "msg": err.Error()})
 			} else if ok, _ := res["ok"].(bool); ok {
@@ -5330,6 +5375,10 @@ issueStep:
 				msg, _ := res["msg"].(string)
 				svcLog("[周常]   ⏳ 鸿蒙每周实践：%s", msg)
 				steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": true, "pending_sync": true, "msg": msg, "detail": res})
+			} else if nm, _ := res["need_manual"].(bool); nm {
+				msg, _ := res["msg"].(string)
+				svcLog("[周常]   ⚠ 鸿蒙每周实践待人工：%s", msg)
+				steps = append(steps, map[string]any{"name": "鸿蒙每周实践", "ok": false, "msg": msg, "detail": res})
 			} else {
 				msg, _ := res["msg"].(string)
 				svcLog("[周常]   ✗ 鸿蒙每周实践未完成：%s", msg)
@@ -5818,6 +5867,7 @@ func (s *Server) snapshotGitCodeDetail(id string) map[string]any {
 
 func (s *Server) handleGitCodeBindState(w http.ResponseWriter, r *http.Request) {
 	const bindCheckTimeout = 20 * time.Second
+	const aidevBindCheckTimeout = 40 * time.Second
 	id := r.URL.Query().Get("id")
 	if id == "" {
 		writeJSON(w, map[string]any{"error": "缺少 id"})
@@ -5898,7 +5948,7 @@ func (s *Server) handleGitCodeBindState(w http.ResponseWriter, r *http.Request) 
 				aidevErr = serr
 				return
 			}
-			aidevBound, aidevUser, aidevErr = task.AidevBindStatusTimeout(sess, bindCheckTimeout)
+			aidevBound, aidevUser, aidevErr = task.AidevBindStatusTimeout(sess, aidevBindCheckTimeout)
 		}()
 	}
 	if checkHarmony {

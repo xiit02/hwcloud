@@ -236,7 +236,9 @@ func cliAutoLogin() (bool, string) {
 	}
 
 	fmt.Fprintf(os.Stderr, "[*] 会话失效，尝试账密自动登录（%s）…\n", id)
-	res, err := task.CamoufoxLogin(acc.Phone, acc.Password, "")
+	loginAccount := strings.TrimSpace(acc.LoginAccount)
+	if loginAccount == "" { loginAccount = acc.Phone }
+	res, err := task.CamoufoxLogin(loginAccount, acc.Password, "")
 	if err != nil && (res == nil || res.Stage == "") {
 		return false, err.Error()
 	}

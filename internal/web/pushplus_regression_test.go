@@ -26,6 +26,28 @@ func (b beanFixture) Points() (int, error) { return b.value, b.err }
 
 func (f notifyMock) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestTaskNotificationSummary(t *testing.T) {
+	summary := buildTaskNotificationSummary(map[string]any{"steps": []map[string]any{
+		{"name": "签到", "ok": true},
+		{"name": "Star", "ok": true, "pending_sync": true, "msg": "等待平台同步"},
+		{"name": "AI 案例", "ok": false, "msg": "上报 HTTP 401"},
+		{"name": "关闭项", "ok": true, "disabled": true},
+	}})
+	if summary.Total != 3 || summary.Done != 1 || summary.Pending != 1 || summary.Failed != 1 || summary.statusLabel() != "部分失败" {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	content, _ := buildTaskNotificationContent(&jobNotify{Account: "fixture", Elapsed: time.Second, Result: map[string]any{"steps": []map[string]any{
+		{"name": "签到", "ok": true},
+		{"name": "Star", "ok": true, "pending_sync": true, "msg": "等待平台同步"},
+		{"name": "AI 案例", "ok": false, "msg": "上报 HTTP 401"},
+	}}}, []beanLine{{AccountID: "fixture", Label: "fixture", Beans: 100, OK: true}}, 100, true)
+	for _, expected := range []string{"完成 1 · 待同步 1 · 失败 1", "成长中心积分：100", "码道活动积分：未知", "待同步不代表平台已确认完成"} {
+		if !strings.Contains(content, expected) {
+			t.Fatalf("summary content missing %q: %s", expected, content)
+		}
+	}
+}
+
 func TestNotificationRegression(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HWCLOUD_HOME", home)
@@ -111,7 +133,7 @@ func TestNotificationRegression(t *testing.T) {
 		if len(messages) != tc.want {
 			t.Fatalf("%s messages=%d want=%d", tc.name, len(messages), tc.want)
 		}
-		if tc.want > 0 && (!strings.Contains(messages[0].Content, tc.status) || !strings.Contains(messages[0].Content, "—（未知）") || !strings.Contains(messages[0].Content, "fake-a：123") || !strings.Contains(messages[0].Content, "已知部分合计：123") || strings.Contains(messages[0].Content, "99999")) {
+		if tc.want > 0 && (!strings.Contains(messages[0].Content, tc.status) || !strings.Contains(messages[0].Content, "fake-b：成长中心 未知") || !strings.Contains(messages[0].Content, "fake-a：成长中心 123") || !strings.Contains(messages[0].Content, "已知部分 123（含未知账号）") || strings.Contains(messages[0].Content, "99999")) {
 			t.Fatalf("wrong status or stale balance: name=%s status=%q content=%q", tc.name, tc.status, messages[0].Content)
 		}
 	}
@@ -135,7 +157,7 @@ func TestNotificationRegression(t *testing.T) {
 	messages = nil
 	cfg.Events.TaskDone = true
 	s.notifyJobDone(&jobNotify{Name: "daily", Label: "daily", Account: "all", Result: map[string]any{"ok": true}})
-	if len(messages) != 1 || !strings.Contains(messages[0].Content, "合计：200") || !strings.Contains(messages[0].Content, "fake-b：77") {
+	if len(messages) != 1 || !strings.Contains(messages[0].Content, "合计：200") || !strings.Contains(messages[0].Content, "fake-b：成长中心 77") {
 		t.Fatal("wrong full sum")
 	}
 	// Explicit all-false events must survive disk loading.
@@ -291,6 +313,10 @@ func TestBarkOnlyNotifyJobDoneAndBatchDetails(t *testing.T) {
 					Msg: "日常：成功 5（含 1 项待同步）",
 					Steps: []string{
 						"✓ 签到：签到成功 +10",
+						"✓ DevSpace：已体验 +30",
+						"✓ 鸿蒙浏览案例：已完成 +10",
+						"✓ 代码仓：已完成 +30",
+						"✓ 云原生：已完成 +30",
 						"⏳ 鸿蒙Star：已点击 Star，等待华为云同步（5~15 分钟）",
 					},
 				},
@@ -305,10 +331,10 @@ func TestBarkOnlyNotifyJobDoneAndBatchDetails(t *testing.T) {
 		t.Fatalf("expected 1 Bark push for Bark-only user, got %d", len(barkSent))
 	}
 	got := barkSent[0]
-	if !strings.Contains(got.Title, "每日任务成功") || !strings.Contains(got.Subtitle, "当前积分 880") {
+	if !strings.Contains(got.Title, "每日任务 已提交，等待同步（5/6）") || !strings.Contains(got.Subtitle, "成长中心 880") {
 		t.Fatalf("unexpected Bark header: title=%q subtitle=%q", got.Title, got.Subtitle)
 	}
-	if !strings.Contains(got.Body, "📋 执行明细：") || !strings.Contains(got.Body, "⏳ 鸿蒙Star") {
+	if !strings.Contains(got.Body, "任务结果：完成 5 · 待同步 1 · 失败 0（共 6 项）") || !strings.Contains(got.Body, "⏳ 鸿蒙Star") {
 		t.Fatalf("expected batch step details in Bark body, got: %q", got.Body)
 	}
 

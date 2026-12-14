@@ -388,8 +388,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	livePoints := make(map[string]int, len(list))
 	accountsOut := make([]map[string]any, 0, len(list))
-	totalPoints := 0
-	hasPoints := false
 
 	s.teleMu.RLock()
 	ssoCopy := make(map[string]SSOState, len(s.ssoStates))
@@ -419,8 +417,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		if e, ok := cachedPointsEntry(a.ID); ok {
 			beans = e.Points
 			livePoints[a.ID] = e.Points
-			totalPoints += e.Points
-			hasPoints = true
 		} else {
 			livePoints[a.ID] = -1
 		}
@@ -463,6 +459,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 	if selectedID == "" && len(list) > 0 {
 		selectedID = list[0].ID
+	}
+	totalPoints := -1
+	if e, ok := cachedPointsEntry(selectedID); ok {
+		totalPoints = e.Points
 	}
 
 	trendTarget := "all"
@@ -515,6 +515,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		pushKind = "telegram"
 	case pushCfg != nil && pushCfg.serverChanOn():
 		pushKind = "serverchan"
+	case pushCfg != nil && pushCfg.webhookOn():
+		pushKind = "webhook"
 	case barkOn || (pushCfg != nil && pushCfg.effectiveBarkURL() != ""):
 		pushKind = "bark"
 	case ppOn || (pushCfg != nil && pushCfg.effectivePushPlusToken() != ""):
@@ -555,10 +557,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		activeJobs = append(activeJobs, &cp)
 	}
 	s.jobMu.Unlock()
-
-	if !hasPoints {
-		totalPoints = -1
-	}
 
 	codeArtsPoints := map[string]any{"balance": nil}
 	if selectedID != "" {
@@ -606,7 +604,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"app": map[string]any{
 			"name":                   "CloudGrow",
-			"version":                "3.2.5",
+			"version":                "3.2.6",
 			"platform":               runtime.GOOS + "/" + runtime.GOARCH,
 			"home":                   config.Root(),
 			"tray_mode":              trayOn,

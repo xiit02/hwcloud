@@ -14,10 +14,10 @@ func TestClassifyLogLevels(t *testing.T) {
 		msg  string
 		want string
 	}{
-		{"任务", "结束：成功 1，失败 0（耗时 1s）", "ok"},
+		{"任务", "结束：账号统计：成功 1 个，失败 0 个（耗时 1s）", "ok"},
+		{"任务", "「每日任务」结束：账号统计：成功 0 个，失败 1 个（耗时 5s）", "error"},
 		{"任务", "「每日任务」已完成（1/1 账号全部成功，耗时 1s）", "ok"},
 		{"任务", "hw_01 每日任务已全部完成（5/5），跳过", "ok"},
-		{"任务", "「每日任务」结束：成功 0，失败 1（耗时 5s）", "error"},
 		{"keepalive-bg", "hw_01 会话失效，已通过账密自动重登恢复", "ok"},
 		{"keepalive-bg", "hw_01 自动重登失败：触发滑块验证", "error"},
 		{"keepalive-bg", "hw_01 保活未恢复：SSO 会话已失效(auth code=0)", "error"},

@@ -94,3 +94,28 @@ func TestRefreshDeveloperSessionDoesNotPersistLoginPage(t *testing.T) {
 		t.Fatal("failed login must not overwrite stored cookies")
 	}
 }
+
+func TestRefreshDeveloperSessionAllowsValidCASWithoutFrSsid(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "cookies.json")
+	if err := os.WriteFile(file, []byte(`[{"name":"_fr_ssid","value":"expired","domain":".huaweicloud.com","path":"/","expires":1},{"name":"cbc-sid","value":"valid-sso","domain":".huaweicloud.com","path":"/","expires":-1}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := huawei.NewForAccount(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.HTTPClient().Transport = aidevRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "auth.huaweicloud.com" {
+			resp := aidevMockResponse(302, "")
+			resp.Header.Set("Location", "https://developer.huaweicloud.com/?ticket=ST-12345-sso&locale=zh-cn")
+			return resp, nil
+		}
+		resp := aidevMockResponse(200, "developer spa")
+		resp.Request = r
+		return resp, nil
+	})
+	if err := refreshDeveloperSession(s); err != nil {
+		t.Fatalf("valid CAS redirect with cbc-sid should not fail when _fr_ssid is expired: %v", err)
+	}
+}

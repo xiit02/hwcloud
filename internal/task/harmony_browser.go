@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/playwright-community/playwright-go"
 
 	"cloudgrow/internal/browser"
+	"cloudgrow/internal/config"
 	"cloudgrow/internal/huawei"
 )
 
@@ -916,7 +918,154 @@ func runHarmonyStarBrowserInner(sess *huawei.Session, stateDir string, headless 
 // 纯协议的 /api/track/visit + /api/track/aishell_click 虽然返回 success，
 // 但成长中心不认。必须真实打开实践中心页面并从「前往AI DevSpace实践」
 // 进入 AI 开发者空间（该动作会触发 aishell_click 与后续页面行为）。
+func devSpaceURLMatched(u string) bool {
+	low := strings.ToLower(strings.TrimSpace(u))
+	return strings.Contains(low, "devstation") ||
+		strings.Contains(low, "devspace") ||
+		strings.Contains(low, "aidevspace") ||
+		strings.Contains(low, "aishell")
+}
+
+func devSpaceLoginRedirected(u string) bool {
+	low := strings.ToLower(strings.TrimSpace(u))
+	return strings.Contains(low, "auth.huaweicloud.com") ||
+		strings.Contains(low, "id1.cloud.huawei.com") ||
+		strings.Contains(low, "/authui/login")
+}
+
+func devSpaceTextMatches(text string) bool {
+	norm := strings.ToLower(strings.Join(strings.Fields(text), " "))
+	if norm == "" {
+		return false
+	}
+	if strings.Contains(norm, "前往ai devspace实践") || strings.Contains(norm, "前往 ai devspace 实践") {
+		return true
+	}
+	hasTarget := strings.Contains(norm, "devspace") || strings.Contains(norm, "开发者空间")
+	if !hasTarget {
+		return false
+	}
+	for _, verb := range []string{"前往", "实践", "体验", "进入", "打开", "开始"} {
+		if strings.Contains(norm, verb) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDevSpaceDone() bool {
+	gs, err := huawei.NewGrowSession()
+	if err != nil {
+		return false
+	}
+	tasks, err := gs.TasksAt(huawei.GrowAPIBase)
+	if err != nil {
+		return false
+	}
+	for _, t := range tasks {
+		if t.TaskTag == huawei.TagDevSpace {
+			return t.Finished()
+		}
+	}
+	return false
+}
+
+const devSpaceFindAndClickJS = `(doClick) => {
+	const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
+	const isVisible = (el) => {
+		if (!el) return false;
+		const style = window.getComputedStyle(el);
+		if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+		const r = el.getBoundingClientRect();
+		return r.width > 12 && r.height > 12;
+	};
+	const hasUserInfo = (() => {
+		try {
+			const raw = localStorage.getItem('hw_user_info');
+			if (!raw) return false;
+			const u = JSON.parse(raw);
+			return !!(u && (u.domainId || u.domain_id || u.domain || u.accountName || u.username || u.userName || u.name));
+		} catch (e) { return false; }
+	})();
+	const textMatch = (t) => {
+		const low = normalize(t).toLowerCase();
+		if (!low) return false;
+		if (low.includes('前往ai devspace实践') || low.includes('前往 ai devspace 实践')) return true;
+		const hasTarget = low.includes('devspace') || low.includes('开发者空间');
+		if (!hasTarget) return false;
+		return ['前往', '实践', '体验', '进入', '打开', '开始'].some((v) => low.includes(v));
+	};
+	const hrefMatch = (el) => {
+		const h = (el.getAttribute && (el.getAttribute('href') || el.href)) || '';
+		const low = String(h).toLowerCase();
+		return low.includes('devstation') || low.includes('devspace') || low.includes('aidevspace') || low.includes('aishell');
+	};
+
+	// 优先精确定位任务卡 #taskDevspace 内的官方按钮（可准确识别是否处于「登录后参与」未登录态）
+	let target = document.querySelector('#taskDevspace a[data-task="devspace"], #taskDevspace .task-action');
+	if (target && !isVisible(target)) target = null;
+	if (target) {
+		const txt = normalize(target.innerText || target.textContent);
+		const needLogin = txt.includes('登录后参与') || txt.includes('登录');
+		const href = (target.href || (target.getAttribute && target.getAttribute('href')) || '').trim();
+		try { target.scrollIntoView({block: 'center', behavior: 'instant'}); } catch (e) {}
+		if (doClick) {
+			target.click();
+			return {found: true, clicked: true, needLogin, hasUserInfo, href, text: txt};
+		}
+		return {found: true, clicked: false, needLogin, hasUserInfo, href, text: txt};
+	}
+
+	const clickables = [...document.querySelectorAll('a, button, [role="button"], [role="link"]')];
+	target = clickables.find((el) => isVisible(el) && textMatch(el.innerText || el.textContent));
+	if (!target) {
+		target = clickables.find((el) => isVisible(el) && hrefMatch(el));
+	}
+	if (!target) {
+		const cards = [...document.querySelectorAll('section, article, li, div')].filter((el) => {
+			if (!isVisible(el)) return false;
+			const txt = normalize(el.innerText);
+			return txt.length > 0 && txt.length < 360 && (txt.toLowerCase().includes('devspace') || txt.includes('开发者空间'));
+		});
+		for (const card of cards) {
+			const btn = [...card.querySelectorAll('a, button, [role="button"]')].find((el) => {
+				if (!isVisible(el)) return false;
+				const t = normalize(el.innerText || el.textContent);
+				return ['前往', '实践', '体验', '去完成', '立即', '进入'].some((v) => t.includes(v)) || hrefMatch(el);
+			});
+			if (btn) {
+				target = btn;
+				break;
+			}
+		}
+	}
+	if (!target) return {found: false, clicked: false, needLogin: false, hasUserInfo, href: '', text: ''};
+
+	const href = (target.href || (target.getAttribute && target.getAttribute('href')) || '').trim();
+	const text = normalize(target.innerText || target.textContent);
+	const needLogin = text.includes('登录后参与');
+	try { target.scrollIntoView({block: 'center', behavior: 'instant'}); } catch (e) {}
+	if (doClick) {
+		target.click();
+		return {found: true, clicked: true, needLogin, hasUserInfo, href, text};
+	}
+	return {found: true, clicked: false, needLogin, hasUserInfo, href, text};
+}`
+
 func RunDevSpaceBrowser(sess *huawei.Session, headless bool) (map[string]any, error) {
+	if isDevSpaceDone() {
+		return map[string]any{
+			"already": true,
+			"done":    true,
+			"status":  "already",
+			"msg":     "AI DevSpace 今日已完成",
+		}, nil
+	}
+	// 成长中心会话(koocdp_sid)与开发者站身份(_fr_ssid)相互独立：
+	// 打开 hands-on-agent 前先续期开发者站身份，避免按钮停在「登录后参与」且 hw_user_info 为空。
+	if stateDir := config.StateDir(); stateDir != "" {
+		_, _ = PreparePracticeSession(stateDir)
+	}
 	if err := browser.EnsureDriver(); err != nil {
 		return nil, err
 	}
@@ -937,8 +1086,18 @@ func RunDevSpaceBrowser(sess *huawei.Session, headless bool) (map[string]any, er
 		return nil, err
 	}
 
+	var popupMu sync.Mutex
 	var popup playwright.Page
-	ctx.On("page", func(p playwright.Page) { popup = p })
+	ctx.On("page", func(p playwright.Page) {
+		popupMu.Lock()
+		popup = p
+		popupMu.Unlock()
+	})
+	getPopup := func() playwright.Page {
+		popupMu.Lock()
+		defer popupMu.Unlock()
+		return popup
+	}
 
 	if _, err := page.Goto("https://hands-on-agent.developer.huaweicloud.com/#tasks", playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
@@ -946,53 +1105,180 @@ func RunDevSpaceBrowser(sess *huawei.Session, headless bool) (map[string]any, er
 	}); err != nil {
 		return nil, fmt.Errorf("打开实践中心失败: %w", err)
 	}
-	page.WaitForTimeout(8000)
+	_ = page.BringToFront()
 
-	loc := page.Locator(`a:has-text("前往AI DevSpace实践")`).First()
-	clicked := false
-	if n, _ := loc.Count(); n > 0 {
-		if err := loc.Click(playwright.LocatorClickOptions{Timeout: playwright.Float(8000)}); err == nil {
-			clicked = true
-		} else if box, _ := loc.BoundingBox(); box != nil {
-			if err2 := page.Mouse().Click(box.X+box.Width/2, box.Y+box.Height/2); err2 == nil {
-				clicked = true
+	// 轮询等待任务卡片与登录态渲染，若按钮处于「登录后参与」则返回 needLogin=true 触发 SSO 自动回跳
+	waitBtnVisible := func(maxSec int) (found bool, needLogin bool, fallbackHref string) {
+		for i := 0; i < maxSec; i++ {
+			if devSpaceLoginRedirected(page.URL()) {
+				return false, true, ""
+			}
+			if v, err := page.Evaluate(devSpaceFindAndClickJS, false); err == nil {
+				if m, ok := v.(map[string]any); ok {
+					if f, _ := m["found"].(bool); f {
+						nl, _ := m["needLogin"].(bool)
+						hasUI, _ := m["hasUserInfo"].(bool)
+						href, _ := m["href"].(string)
+						// 页面刚加载时先给 developer-pep2-template 几秒钟同步登录态与 hw_user_info
+						if !nl && (hasUI || i >= 5) {
+							return true, false, href
+						}
+						if nl && i >= 6 {
+							return true, true, href
+						}
+					}
+				}
+			}
+			if i == 3 || i == 8 {
+				_, _ = page.Evaluate(`() => {
+					const el = document.querySelector('#taskDevspace') || document.querySelector('#tasks');
+					if (el) el.scrollIntoView({block: 'center'});
+					else window.scrollBy(0, 500);
+				}`)
+			}
+			page.WaitForTimeout(1000)
+		}
+		return false, false, ""
+	}
+
+	btnFound, needLogin, fallbackHref := waitBtnVisible(14)
+	if btnFound && needLogin {
+		// 按钮显示「登录后参与」说明实践中心未同步开发者站登录态：点一次借现有华为云 SSO 自动回跳登录
+		_, _ = page.Evaluate(devSpaceFindAndClickJS, true)
+		for i := 0; i < 15; i++ {
+			page.WaitForTimeout(1000)
+			if strings.Contains(page.URL(), "hands-on-agent.developer.huaweicloud.com") {
+				if v, err := page.Evaluate(devSpaceFindAndClickJS, false); err == nil {
+					if m, ok := v.(map[string]any); ok {
+						if f, _ := m["found"].(bool); f {
+							if nl, _ := m["needLogin"].(bool); !nl {
+								btnFound = true
+								needLogin = false
+								fallbackHref, _ = m["href"].(string)
+								break
+							}
+						}
+					}
+				}
 			}
 		}
 	}
-	page.WaitForTimeout(9000)
-
-	target := page
-	if popup != nil {
-		_ = popup.WaitForLoadState(playwright.PageWaitForLoadStateOptions{State: playwright.LoadStateDomcontentloaded})
-		target = popup
+	if !btnFound && !devSpaceLoginRedirected(page.URL()) {
+		_, _ = page.Reload(playwright.PageReloadOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+			Timeout:   playwright.Float(60000),
+		})
+		btnFound, needLogin, fallbackHref = waitBtnVisible(14)
 	}
-	// AI 开发者空间首次进入会有协议弹窗，点「进入」；没有就跳过
-	for _, sel := range []string{`button:has-text("进入")`, `button:has-text("同意并继续")`} {
-		b := target.Locator(sel).First()
-		if n, _ := b.Count(); n > 0 {
-			_ = b.Click(playwright.LocatorClickOptions{Timeout: playwright.Float(4000)})
-			target.WaitForTimeout(2000)
-			break
+
+	if devSpaceLoginRedirected(page.URL()) || (btnFound && needLogin) {
+		finalURL := page.URL()
+		return map[string]any{
+			"clicked":   false,
+			"final_url": finalURL,
+			"reason":    "实践中心处于未登录态（按钮显示「登录后参与」），会话未生效",
+		}, fmt.Errorf("DevSpace 未完成：实践中心未检测到华为云登录态（请先执行保活或重新登录华为云）")
+	}
+
+	// 优先用 Playwright 真实点击 #taskDevspace 可见按钮；跳过隐藏节点，失败后依次降级
+	clicked := false
+	clickVisibleLocator := func(sel string) bool {
+		locs := page.Locator(sel)
+		n, _ := locs.Count()
+		for i := 0; i < n; i++ {
+			item := locs.Nth(i)
+			vis, _ := item.IsVisible()
+			if !vis {
+				continue
+			}
+			_ = item.ScrollIntoViewIfNeeded()
+			if err := item.Click(playwright.LocatorClickOptions{Timeout: playwright.Float(6000)}); err == nil {
+				return true
+			}
+			if err := item.Click(playwright.LocatorClickOptions{Force: playwright.Bool(true), Timeout: playwright.Float(4000)}); err == nil {
+				return true
+			}
+			if box, _ := item.BoundingBox(); box != nil && box.Width > 0 && box.Height > 0 {
+				if err2 := page.Mouse().Click(box.X+box.Width/2, box.Y+box.Height/2); err2 == nil {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	if btnFound {
+		for _, sel := range []string{
+			`#taskDevspace a[data-task="devspace"]`,
+			`#taskDevspace .task-action`,
+			`a:has-text("前往AI DevSpace实践")`,
+			`a:has-text("前往 AI DevSpace 实践")`,
+			`button:has-text("前往AI DevSpace实践")`,
+			`a:has-text("DevSpace")`,
+		} {
+			if clickVisibleLocator(sel) {
+				clicked = true
+				break
+			}
+		}
+		if !clicked {
+			if v, err := page.Evaluate(devSpaceFindAndClickJS, true); err == nil {
+				if m, ok := v.(map[string]any); ok {
+					clicked, _ = m["clicked"].(bool)
+					if h, _ := m["href"].(string); h != "" && fallbackHref == "" {
+						fallbackHref = h
+					}
+				}
+			}
 		}
 	}
-	target.WaitForTimeout(8000)
 
-	// DEVSPACE_VERIFY_PATCH
-	//
-	// 原来这里无条件 return nil 错误，只要函数走到末尾就算成功 ——
-	// 哪怕 clicked=false（压根没找到「前往AI DevSpace实践」按钮）。
-	// 结果 runDaily 记「已通过浏览器体验」，但成长中心的
-	// 「每日体验AI DevSpace」一直未完成，而日志看不出任何异常。
-	// 实测 2026-11-19 就是这样：日志说成功，任务列表说未完成。
-	//
-	// 现在分三档：
-	//   clicked=false           → 明确报错（按钮没找到，多半页面改版）
-	//   clicked=true 但没进空间 → 报错（点击无效或被拦）
-	//   clicked=true 且已进入   → 成功
-	entered := false
-	if u := target.URL(); strings.Contains(u, "devstation") ||
-		strings.Contains(u, "devspace") || strings.Contains(u, "aidevspace") {
-		entered = true
+	// 轮询等待新标签页弹出或当前页跳转（最多 12 秒，不必固定死等）
+	var target playwright.Page = page
+	if clicked {
+		for i := 0; i < 12; i++ {
+			if p := getPopup(); p != nil {
+				target = p
+				_ = p.WaitForLoadState(playwright.PageWaitForLoadStateOptions{
+					State:   playwright.LoadStateDomcontentloaded,
+					Timeout: playwright.Float(20000),
+				})
+				if devSpaceURLMatched(p.URL()) {
+					break
+				}
+			} else if devSpaceURLMatched(page.URL()) {
+				target = page
+				break
+			}
+			page.WaitForTimeout(1000)
+		}
+		// 已真实触发按钮点击（上报 aishell_click），若弹窗被拦但拿到了 DevSpace 链接则补跳一次
+		if !devSpaceURLMatched(target.URL()) && devSpaceURLMatched(fallbackHref) {
+			_, _ = page.Goto(fallbackHref, playwright.PageGotoOptions{
+				WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+				Timeout:   playwright.Float(45000),
+			})
+			target = page
+		}
+	}
+
+	// AI 开发者空间首次进入会有协议弹窗，点「进入」；没有就跳过
+	if clicked {
+		for _, sel := range []string{`button:has-text("进入")`, `button:has-text("同意并继续")`, `button:has-text("立即体验")`} {
+			b := target.Locator(sel).First()
+			if vis, _ := b.IsVisible(); vis {
+				_ = b.Click(playwright.LocatorClickOptions{Timeout: playwright.Float(4000)})
+				target.WaitForTimeout(2000)
+				break
+			}
+		}
+		target.WaitForTimeout(8000)
+	}
+
+	entered := devSpaceURLMatched(target.URL())
+	if !entered && clicked {
+		// 兼容华为云更换 DevSpace 跳转域名但成长中心已记账的场景
+		entered = isDevSpaceDone()
 	}
 
 	finalURL := target.URL()
@@ -1001,7 +1287,7 @@ func RunDevSpaceBrowser(sess *huawei.Session, headless bool) (map[string]any, er
 			"clicked":   false,
 			"final_url": finalURL,
 			"reason":    "找不到「前往AI DevSpace实践」按钮",
-		}, fmt.Errorf("DevSpace 未完成：找不到「前往AI DevSpace实践」按钮（页面可能改版）")
+		}, fmt.Errorf("DevSpace 未完成：找不到「前往AI DevSpace实践」按钮（当前 URL: %s）", clipURL(finalURL))
 	}
 	if !entered {
 		return map[string]any{

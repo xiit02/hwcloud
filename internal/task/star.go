@@ -54,14 +54,22 @@ func StarRepo(dryRun bool) (map[string]any, error) {
 		return nil, err
 	}
 
-	// 先访问首页，让前端用 refresh_token 换新 access_token
-	if _, err := page.Goto("https://gitcode.com", playwright.PageGotoOptions{
-		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-		Timeout:   playwright.Float(60000),
-	}); err != nil {
-		return nil, err
+	// 先访问首页，让前端用 refresh_token 换新 access_token（带瞬时断连重试）
+	var homeErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, homeErr = page.Goto("https://gitcode.com", playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+			Timeout:   playwright.Float(60000),
+		}); homeErr == nil {
+			break
+		}
+		page.WaitForTimeout(2000)
+	}
+	if homeErr != nil {
+		return nil, homeErr
 	}
 	page.WaitForTimeout(6000)
+	dismissGitcodeGuide(page)
 
 	// 组织仓库列表。用 Evaluate 直接 fetch，省得解析页面。
 	raw, err := page.Evaluate(`async (org) => {
@@ -99,55 +107,52 @@ func StarRepo(dryRun bool) (map[string]any, error) {
 			continue
 		}
 		// 仓库首页要先拉 README / 目录树 / 统计，实测 6-8 秒 status-btn 才出现
-		page.WaitForSelector(".status-btn", playwright.PageWaitForSelectorOptions{
+		_, _ = page.WaitForSelector(".status-btn", playwright.PageWaitForSelectorOptions{
 			Timeout: playwright.Float(15000),
 		})
 		page.WaitForTimeout(1500)
+		dismissGitcodeGuide(page)
+		if loggedIn, why := gitcodePageLoggedIn(page); !loggedIn {
+			return nil, fmt.Errorf("GitCode 会话已失效（%s），请先在 Web 控制台重新登录 GitCode", why)
+		}
 
-		st, err := page.Evaluate(`() => {
-			const els = Array.from(document.querySelectorAll('.status-btn'));
-			const s = els.find(e => /star/i.test(e.innerText || ''));
-			if (!s) return {found: false};
-			const t = (s.innerText || '').trim();
-			return {found: true, text: t, starred: /starred/i.test(t)};
-		}`)
-		if err != nil {
+		// 复用鸿蒙 Star 已验证的可见按钮检测与点击逻辑（跳过页面顶部隐藏的 0x0 节点，兼容 Starred / 已 Star）
+		beforeText, alreadyStarred := starButtonState(page)
+		if beforeText == "" {
 			continue
 		}
-		sm, _ := st.(map[string]any)
-		if sm == nil || sm["found"] != true {
-			continue
-		}
-		if starred, _ := sm["starred"].(bool); starred {
+		if alreadyStarred {
 			continue // 已 star，看下一个
 		}
 
 		out["repo"] = name
 		out["url"] = url
-		out["button_before"] = sm["text"]
+		out["button_before"] = beforeText
 		if dryRun {
 			out["result"] = "dry-run（未点击）"
 			return out, nil
 		}
 
-		// JS 点击 —— 按钮宽高为 0，Playwright 的 click 会卡在 not visible
-		if _, err := page.Evaluate(`() => {
-			const els = Array.from(document.querySelectorAll('.status-btn'));
-			const s = els.find(e => /star/i.test(e.innerText || ''));
-			if (s) s.click();
-		}`); err != nil {
-			return out, err
+		before, after, clickErr := clickGitcodeStar(page)
+		if before != "" {
+			out["button_before"] = before
 		}
-		page.WaitForTimeout(3500)
-
-		after, _ := page.Evaluate(`() => {
-			const els = Array.from(document.querySelectorAll('.status-btn'));
-			const s = els.find(e => /star/i.test(e.innerText || ''));
-			return s ? (s.innerText || '').trim() : '';
-		}`)
-		afterStr, _ := after.(string)
-		out["button_after"] = afterStr
-		out["ok"] = strings.Contains(strings.ToLower(afterStr), "starred")
+		if clickErr != nil {
+			out["ok"] = false
+			out["result"] = fmt.Sprintf("点击 %s Star 按钮失败：%v", name, clickErr)
+			return out, nil
+		}
+		_, nowStarred := starButtonState(page)
+		if !nowStarred {
+			nowStarred = strings.Contains(strings.ToLower(after), "starred") || strings.Contains(after, "已 Star")
+		}
+		out["button_after"] = after
+		out["ok"] = nowStarred
+		if nowStarred {
+			out["result"] = "已 Star " + name
+		} else {
+			out["result"] = fmt.Sprintf("已点击 %s 的 Star 按钮，但状态未变为 Starred（点击前 %q → 点击后 %q）", name, before, after)
+		}
 		return out, nil
 	}
 

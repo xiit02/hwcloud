@@ -165,6 +165,9 @@ func CreateIssueAt(issuesNewURL, title, body, template string, headless, dryRun 
 	if strings.TrimSpace(issuesNewURL) == "" {
 		issuesNewURL = config.GitCodeIssuesNew
 	}
+	if _, err := os.Stat(config.GitCodeStateFile()); err != nil {
+		return nil, fmt.Errorf("未找到 GitCode 会话，请先在 Web 控制台登录并绑定 GitCode")
+	}
 	const maxAttempts = 3
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -174,6 +177,10 @@ func CreateIssueAt(issuesNewURL, title, body, template string, headless, dryRun 
 				fmt.Printf("[*] 第 %d 轮尝试成功\n", attempt)
 			}
 			return res, nil
+		}
+		if isGitCodeNonRetryableErr(err) {
+			fmt.Printf("[!] 命中不可重试前置错误，立即结束: %v\n", err)
+			return nil, err
 		}
 		lastErr = err
 		fmt.Printf("[!] 第 %d/%d 轮失败: %v\n", attempt, maxAttempts, err)
@@ -443,6 +450,7 @@ func createIssueOnceAt(issuesNewURL, title, body, template string, headless, dry
 	// 标题框在表单头部先出来，.cm-content 要再等一会儿（实测 0-6 秒不等），
 	// 之前直接用 Count() 拿到 0 就判失败，属于时序误判。
 	// 这里轮询等 .cm-content 出现，最多 20 秒。
+	// 兼容 CodeMirror 6 (.cm-content)、textarea 以及新版 ProseMirror/TipTap/Milkdown ([contenteditable="true"]) 编辑器
 	nEditor := 0
 	editorSelector := `.cm-content`
 	for wait := 0; wait < 20; wait++ {
@@ -456,10 +464,21 @@ func createIssueOnceAt(issuesNewURL, title, body, template string, headless, dry
 			editorSelector = `textarea[name*="description"], textarea[placeholder*="描述"], textarea[placeholder*="内容"], textarea[placeholder*="content" i], textarea`
 			break
 		}
+		if c, _ := page.Locator(`.ProseMirror, .vditor-ir [contenteditable="true"], [contenteditable="true"][role="textbox"], [contenteditable="true"]`).Count(); c > 0 {
+			// 只采纳可见且尺寸像正文编辑区的 contenteditable（排除标题/小控件）
+			if visCount, err := page.Evaluate(`() => {
+				return [...document.querySelectorAll('.ProseMirror, .vditor-ir [contenteditable="true"], [contenteditable="true"][role="textbox"], [contenteditable="true"]')]
+					.filter(e => { const r = e.getBoundingClientRect(); return r.width >= 150 && r.height >= 40; }).length;
+			}`); err == nil && toInt(visCount) > 0 {
+				nEditor = toInt(visCount)
+				editorSelector = `.ProseMirror, .vditor-ir [contenteditable="true"], [contenteditable="true"][role="textbox"], [contenteditable="true"]`
+				break
+			}
+		}
 		page.WaitForTimeout(1000)
 	}
 	if nEditor == 0 {
-		return nil, fmt.Errorf("Issue 编辑器未加载（.cm-content 与 textarea 数量均为 0，当前 %s）", page.URL())
+		return nil, fmt.Errorf("Issue 编辑器未加载（.cm-content / textarea / contenteditable 数量均为 0，当前 %s）", page.URL())
 	}
 
 	// CM6_FIX
@@ -1036,11 +1055,43 @@ func loginGitCodeAuto(account, password string, timeoutSec int, verifyFresh bool
 		return nil, gotoErr
 	}
 	// 页面是 Vue 应用，DOM 里 login-tab 要等 JS 渲染完才出现，最多等待 20 秒。
+	// 若复用持久化 Profile 时账号其实已处于登录态，/login 会直接跳回首页（没有 .login-tab），
+	// 此时直接保存最新 storage_state 即可，避免误报「找不到密码登录入口」。
+	alreadyLoggedIn := false
 	for i := 0; i < 40; i++ {
 		if n, err := page.Locator(".login-tab").Count(); err == nil && n > 0 {
 			break
 		}
+		if !verifyFresh {
+			curU := strings.ToLower(page.URL())
+			if (strings.Contains(curU, "gitcode.com") || strings.Contains(curU, "atomgit.com")) && !strings.Contains(curU, "/login") {
+				if cks, cerr := ctx.Cookies(); cerr == nil {
+					for _, ck := range cks {
+						if ck.Name == "GITCODE_ACCESS_TOKEN" && ck.Value != "" {
+							alreadyLoggedIn = true
+							break
+						}
+					}
+				}
+				if alreadyLoggedIn {
+					break
+				}
+			}
+		}
 		page.WaitForTimeout(500)
+	}
+	if alreadyLoggedIn {
+		page.WaitForTimeout(2000)
+		if err := os.MkdirAll(config.StateDir(), 0o755); err != nil {
+			return nil, err
+		}
+		if _, err := ctx.StorageState(playwright.BrowserContextStorageStateOptions{
+			Path: playwright.String(config.GitCodeStateFile()),
+		}); err != nil {
+			return nil, fmt.Errorf("保存已登录 GitCode 会话失败: %w", err)
+		}
+		fmt.Printf("[+] GitCode 持久化 Profile 已处于登录态，已刷新会话：%s\n", config.GitCodeStateFile())
+		return map[string]any{"ok": true, "reused": true, "url": page.URL()}, nil
 	}
 	page.WaitForTimeout(1000)
 	fmt.Printf("[*] GitCode 登录页：%s\n", page.URL())

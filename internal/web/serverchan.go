@@ -60,7 +60,7 @@ func sendServerChan(cfg *serverChanConfig, title, content string) error {
 	if r := []rune(title); len(r) > 32 {
 		title = string(r[:32])
 	}
-	payload := map[string]any{"title": title, "desp": content}
+	payload := map[string]any{"title": title, "desp": markdownNotification(title, content)}
 	if ch := strings.TrimSpace(cfg.Channel); ch != "" {
 		payload["channel"] = ch
 	}

@@ -129,6 +129,12 @@ func RunGalleryPublish(opts GalleryOptions) (*GalleryResult, error) {
 		opts.Timeout = 90 * time.Minute
 	}
 
+	// 前置快速校验：步骤 3 必须依赖 GitCode 账密完成 OAuth 授权。
+	// 若账号尚未配置 GitCode 账密，直接秒退，避免先拉起浏览器、在 DevSpace 傻等或创作完才失败。
+	if !hasAccountGitCodeCredentials() {
+		return nil, fmt.Errorf("账号未绑定 GitCode 账密（展览馆作品发布需 GitCode OAuth 授权），请先在「账号与会话」绑定 GitCode 后再执行")
+	}
+
 	pw, err := playwright.Run()
 	if err != nil {
 		return nil, fmt.Errorf("启动 playwright 失败: %v", err)
@@ -666,12 +672,21 @@ func openAIShell(ctx playwright.BrowserContext) (playwright.Page, playwright.Fra
 		page = p2
 		page.SetDefaultTimeout(180000)
 	}
-	page.WaitForTimeout(6000)
+	page.WaitForTimeout(2500)
+	if pageShowsRealNameAuth(page) {
+		return nil, nil, fmt.Errorf(realNameAuthErrorMsg)
+	}
 
 	dismissGalleryDialogs(page)
+	if pageShowsRealNameAuth(page) {
+		return nil, nil, fmt.Errorf(realNameAuthErrorMsg)
+	}
 
 	var shell playwright.Frame
 	for i := 0; i < 20; i++ {
+		if pageShowsRealNameAuth(page) {
+			return nil, nil, fmt.Errorf(realNameAuthErrorMsg)
+		}
 		for _, f := range page.Frames() {
 			u := f.URL()
 			if strings.Contains(u, "workspace.developer.huaweicloud.com") &&
@@ -1038,6 +1053,9 @@ func navigateFromGrowthCenter(ctx playwright.BrowserContext, page playwright.Pag
 func dismissGalleryDialogs(page playwright.Page) {
 	for round := 1; round <= 5; round++ {
 		b, _ := page.Locator("body").InnerText()
+		if detectRealNameAuthPrompt(b) {
+			return
+		}
 		if !(strings.Contains(b, "立即开通") || strings.Contains(b, "临时凭据自动配置") ||
 			(strings.Contains(b, "华为云开发者服务协议") && strings.Contains(b, "我已阅读并同意"))) {
 			return

@@ -52,7 +52,7 @@
         </div>
         <div class="brand-meta">
           <div class="brand-title">CloudGrow</div>
-          <div class="brand-sub"><span class="pill-mini">v3.2.5</span><span id="brandModeText">托盘运行中</span></div>
+          <div class="brand-sub"><span class="pill-mini">v3.2.6</span><span id="brandModeText">托盘运行中</span></div>
         </div>
       </div>
 
@@ -115,8 +115,8 @@
           <div class="topbar-title-row">
             <h2 id="viewTitle">总览仪表盘</h2>
             <span id="topbarStatusPill" class="topbar-status-pill"><span class="pulse-dot mini"></span><span id="topbarStatusText">后台自动巡检中</span></span>
-            <span class="topbar-sub" id="viewSubtitle">进度、当前执行与需要处理的事项</span>
           </div>
+          <div class="topbar-sub" id="viewSubtitle">进度、当前执行与需要处理的事项</div>
         </div>
         <div class="topbar-right">
           <div id="topbarActions" class="topbar-actions">
@@ -295,7 +295,7 @@
           <div class="card-header">
             <div>
               <h3>每日任务流水线明细</h3>
-              <p class="card-sub">按顺序执行，已完成项自动跳过；支持单步调试</p>
+              <p class="card-sub">按顺序执行，已完成项自动跳过；单项操作会重新检查状态并按需执行</p>
             </div>
             <button id="btnRunDailySingle" class="btn btn-primary btn-sm">▶ 执行当前号全部日常</button>
           </div>
@@ -444,6 +444,7 @@
               </div>
               <div class="btn-group">
                 <button type="button" id="taskPolicyReload" class="btn btn-secondary">重新读取</button>
+                <button type="button" id="taskPolicyApplyAll" class="btn btn-secondary hidden" disabled>应用到全部账号</button>
                 <button type="button" id="taskPolicySave" class="btn btn-primary" disabled>保存配置</button>
               </div>
             </div>
@@ -568,6 +569,19 @@
                 </div>
                 <div class="ch-right">
                   <span class="badge badge-muted" id="listBadge-serverchan">未配置</span>
+                </div>
+              </button>
+
+              <button type="button" class="channel-item" data-push-ch="webhook" role="tab" aria-selected="false">
+                <div class="channel-left">
+                  <div class="ch-icon ch-webhook">W</div>
+                  <div class="ch-meta">
+                    <div class="ch-name">通用 Webhook</div>
+                    <div class="ch-sub">HTTP 回调 · 自定义模板与请求头</div>
+                  </div>
+                </div>
+                <div class="ch-right">
+                  <span class="badge badge-muted" id="listBadge-webhook">未配置</span>
                 </div>
               </button>
             </div>
@@ -946,6 +960,87 @@
                   <button type="button" id="btnClearServerchan" class="btn btn-ghost danger-text">清空</button>
                 </div>
               </form>
+            </div>
+
+            <!-- Panel 9: Generic Webhook -->
+            <div class="push-panel hidden" id="pushPanel-webhook">
+              <div class="card-header">
+                <div>
+                  <h3>通用 Webhook 推送配置</h3>
+                  <p class="card-sub">适配任意 HTTP 接收端（Discord、Slack、Gotify、ntfy、n8n、自建服务等），支持自定义模板、请求头与签名。</p>
+                </div>
+                <span class="badge badge-muted" id="webhookStatusBadge">未配置</span>
+              </div>
+              <form id="webhookForm" class="stack-form">
+                <div class="field-compact">
+                  <label for="webhookUrlInput">Webhook 地址</label>
+                  <input id="webhookUrlInput" type="password" placeholder="https://example.com/webhook（支持 {{title}} / {{content}} 占位符）" autocomplete="off">
+                  <div class="field-hint" id="webhookUrlHint">当前地址：尚未配置（留空保存保留原地址）</div>
+                </div>
+                <div class="form-2col">
+                  <div class="field-compact">
+                    <label for="webhookMethodSelect">请求方式</label>
+                    <select id="webhookMethodSelect">
+                      <option value="POST">POST（推荐）</option>
+                      <option value="PUT">PUT</option>
+                      <option value="GET">GET（通过 URL 占位符传参）</option>
+                    </select>
+                  </div>
+                  <div class="field-compact" id="webhookContentTypeGroup">
+                    <label for="webhookContentTypeSelect">内容格式（Content-Type）</label>
+                    <select id="webhookContentTypeSelect">
+                      <option value="json">JSON（application/json）</option>
+                      <option value="form">表单（application/x-www-form-urlencoded）</option>
+                      <option value="text">纯文本（text/plain）</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field-compact" id="webhookBodyGroup">
+                  <label for="webhookBodyTemplateInput">自定义请求体模板（选填）</label>
+                  <textarea id="webhookBodyTemplateInput" rows="3" placeholder='留空使用默认结构 {"title","content","event","level","source","timestamp"}；自定义示例：{"text":"{{title}}\n{{content}}"}'></textarea>
+                  <div class="field-hint">可用变量：<code>{{title}}</code>、<code>{{content}}</code>、<code>{{event}}</code>、<code>{{level}}</code>、<code>{{timestamp}}</code>（JSON 模式会自动转义换行与引号）。</div>
+                </div>
+                <div class="form-2col">
+                  <div class="field-compact">
+                    <label for="webhookHeadersInput">自定义请求头（选填）</label>
+                    <textarea id="webhookHeadersInput" rows="3" placeholder="每行 Key: Value 或 JSON 对象，例如：&#10;Authorization: Bearer your-token"></textarea>
+                    <div class="field-hint" id="webhookHeadersHint">未配置自定义请求头（留空保存保留原配置）</div>
+                    <label class="inline-check hidden" id="webhookClearHeadersWrap">
+                      <input type="checkbox" id="webhookClearHeadersCheck">
+                      <span>移除已保存的自定义请求头</span>
+                    </label>
+                  </div>
+                  <div class="field-compact">
+                    <label for="webhookSecretInput">签名密钥 Secret（选填）</label>
+                    <input id="webhookSecretInput" type="password" placeholder="开启后附加 X-CloudGrow-Signature 请求头" autocomplete="off">
+                    <div class="field-hint" id="webhookSecretHint">未开启 HMAC-SHA256 签名（留空保存保留原密钥）</div>
+                    <label class="inline-check hidden" id="webhookClearSecretWrap">
+                      <input type="checkbox" id="webhookClearSecretCheck">
+                      <span>移除已保存的签名密钥</span>
+                    </label>
+                  </div>
+                </div>
+                <label class="switch-row-modern" style="margin:6px 0 14px">
+                  <span>启用通用 Webhook 推送通道</span>
+                  <span class="switch-toggle">
+                    <input type="checkbox" id="webhookEnabledCheck">
+                    <span class="switch-slider"></span>
+                  </span>
+                </label>
+                <div class="btn-group">
+                  <button type="submit" class="btn btn-primary">保存 Webhook 配置</button>
+                  <button type="button" id="btnTestWebhook" class="btn btn-secondary">发送测试推送</button>
+                  <button type="button" id="btnClearWebhook" class="btn btn-ghost danger-text">清空</button>
+                </div>
+              </form>
+              <details class="advanced-fold" style="margin-top:14px">
+                <summary>常见平台模板与签名校验说明</summary>
+                <ol class="guide-steps">
+                  <li>默认 POST JSON 推送体包含 <code>title</code>、<code>content</code>、<code>event</code>、<code>level</code>（<code>info</code> / <code>alert</code>）、<code>source</code> 和 <code>timestamp</code> 字段。</li>
+                  <li>对接 Discord / Slack 时，在「自定义请求体模板」中填写 <code>{"content":"{{title}}\n{{content}}"}</code> 或 <code>{"text":"{{title}}\n{{content}}"}</code> 即可。</li>
+                  <li>配置签名密钥后，请求会自动附带 <code>X-CloudGrow-Timestamp</code> 与 <code>X-CloudGrow-Signature: sha256=...</code>（对 <code>timestamp + "\n" + body</code> 计算 HMAC-SHA256）。</li>
+                </ol>
+              </details>
             </div>
           </div>
 

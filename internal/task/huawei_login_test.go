@@ -1,6 +1,125 @@
 package task
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/playwright-community/playwright-go"
+)
+
+func TestHuaweiLoginIdentityValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		personal map[string]any
+		expected string
+		wantErr  bool
+	}{
+		{"matching", map[string]any{"domain_name": "tenant-a"}, "tenant-a", false},
+		{"different", map[string]any{"domain_name": "tenant-b"}, "tenant-a", true},
+		{"missing identity", nil, "tenant-a", true},
+		{"case differs", map[string]any{"domain_name": "TENANT-A"}, "tenant-a", true},
+		{"fallback name", map[string]any{"iam_name": "tenant-a"}, "tenant-a", false},
+		{"empty placeholder", map[string]any{"domain_name": "tenant-a"}, "", false},
+		{"unknown placeholder", map[string]any{"domain_name": "tenant-a"}, "未知用户", false},
+		{"phone placeholder", map[string]any{"domain_name": "tenant-a"}, "13800138000", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateHuaweiLoginIdentity(tc.personal, tc.expected); (err != nil) != tc.wantErr {
+				t.Fatalf("unexpected identity validation result: %v", err)
+			}
+		})
+	}
+}
+
+type huaweiTestLocator interface {
+	playwright.Locator
+}
+
+type huaweiSelectionItem struct {
+	huaweiTestLocator
+	name    string
+	visible bool
+	clicks  int
+}
+
+func (item *huaweiSelectionItem) IsVisible(options ...playwright.LocatorIsVisibleOptions) (bool, error) {
+	return item.visible, nil
+}
+func (item *huaweiSelectionItem) InnerText(options ...playwright.LocatorInnerTextOptions) (string, error) {
+	return item.name, nil
+}
+func (item *huaweiSelectionItem) Click(options ...playwright.LocatorClickOptions) error {
+	item.clicks++
+	return nil
+}
+
+type huaweiSelectionItems struct {
+	huaweiTestLocator
+	items []playwright.Locator
+}
+
+func (items *huaweiSelectionItems) All() ([]playwright.Locator, error) { return items.items, nil }
+
+type huaweiSelectionFrame struct {
+	playwright.Frame
+	t     *testing.T
+	items []playwright.Locator
+}
+
+func (frame *huaweiSelectionFrame) GetByText(text any, options ...playwright.FrameGetByTextOptions) playwright.Locator {
+	if text != "tenant-a" || len(options) != 1 || options[0].Exact == nil || !*options[0].Exact {
+		frame.t.Fatal("account selection must use exact saved account name")
+	}
+	return &huaweiSelectionItems{items: frame.items}
+}
+
+type huaweiSelectionPage struct {
+	playwright.Page
+	main   playwright.Frame
+	frames []playwright.Frame
+}
+
+func (page *huaweiSelectionPage) MainFrame() playwright.Frame { return page.main }
+func (page *huaweiSelectionPage) Frames() []playwright.Frame  { return page.frames }
+
+func TestHuaweiAccountSelectionUniqueVisibleExactMatch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		names    []string
+		visible  []bool
+		expected string
+		want     bool
+	}{
+		{"unique", []string{"tenant-a"}, []bool{true}, "tenant-a", true},
+		{"hidden duplicate", []string{"tenant-a", "tenant-a"}, []bool{true, false}, "tenant-a", true},
+		{"ambiguous", []string{"tenant-a", "tenant-a"}, []bool{true, true}, "tenant-a", false},
+		{"no match", []string{"tenant-b"}, []bool{true}, "tenant-a", false},
+		{"partial name", []string{"tenant-a-extra"}, []bool{true}, "tenant-a", false},
+		{"empty expected", nil, nil, "", false},
+		{"unknown expected", nil, nil, "未知用户", false},
+		{"phone expected", nil, nil, "13800138000", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := &huaweiSelectionFrame{t: t}
+			items := make([]*huaweiSelectionItem, len(tc.names))
+			for i, name := range tc.names {
+				items[i] = &huaweiSelectionItem{name: name, visible: tc.visible[i]}
+				frame.items = append(frame.items, items[i])
+			}
+			page := &huaweiSelectionPage{main: frame, frames: []playwright.Frame{frame}}
+			if got := selectHuaweiLoginAccount(page, tc.expected); got != tc.want {
+				t.Fatalf("selected=%v, want %v", got, tc.want)
+			}
+			clicks := 0
+			for _, item := range items {
+				clicks += item.clicks
+			}
+			if tc.want && clicks != 1 || !tc.want && clicks != 0 {
+				t.Fatalf("unexpected selection clicks: %d", clicks)
+			}
+		})
+	}
+}
 
 func TestClassifyHuaweiLoginBlocker(t *testing.T) {
 	// 1. 正常华为云密码登录页（自带「短信验证码登录」切换 Tab）绝不能误杀为 need_sms
@@ -89,7 +208,23 @@ func TestIsHuaweiLoginURL(t *testing.T) {
 	if !isHuaweiLoginURL("https://id1.cloud.huawei.com/UnifiedIDMPortal/portal/index.html") {
 		t.Fatal("expected id1.cloud.huawei.com to be login URL")
 	}
+	if !isHuaweiLoginURL("https://id5.cloud.huawei.com/UnifiedIDMPortal/portal/index.html") {
+		t.Fatal("expected id5.cloud.huawei.com to be login URL")
+	}
 	if isHuaweiLoginURL("https://grow.developer.huaweicloud.com/home") {
 		t.Fatal("grow.developer.huaweicloud.com should NOT be login URL")
+	}
+}
+
+func TestHuaweiIntlLoginFallbackHelpers(t *testing.T) {
+	got := huaweiIntlLoginURL("https://auth.huaweicloud.com/authui/login.html?service=https%3A%2F%2Fgrow.developer.huaweicloud.com&locale=zh-cn#/login")
+	if !strings.Contains(got, "site=intl") || !strings.HasSuffix(got, "#/login") {
+		t.Fatalf("unexpected intl login url: %q", got)
+	}
+	if !isHuaweiIDMainlandSDKURL("https://id1.cloud.huawei.com/CAS/static_rss/blue/rss_20261029/UnifiedIDMPortal/vue3/common/hwidJSSDK.js?cas20191101") {
+		t.Fatal("expected mainland hwidJSSDK URL to match")
+	}
+	if isHuaweiIDMainlandSDKURL("https://h5hosting-dra.dbankcdn.com/cch5/HWIDPlatform/hwidJSSDK.js") {
+		t.Fatal("dbankcdn intl URL must not match mainland id1 detector")
 	}
 }

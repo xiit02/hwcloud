@@ -63,7 +63,7 @@ func cloneTaskPolicy(policy map[string]bool) map[string]bool {
 	return cloned
 }
 
-// TaskEnabled keeps legacy tasks enabled by default; CodeArts requires opt-in.
+// TaskEnabled keeps existing tasks enabled by default; CodeArts requires opt-in.
 func (a *Account) TaskEnabled(key string) bool {
 	for _, task := range taskDefinitions {
 		if task.Key == key {

@@ -169,7 +169,7 @@
   const VIEW_SUBTITLES = {
     overview: '进度、当前执行与需要处理的事项',
     accounts: '集中管理登录、凭据与 GitCode 绑定',
-    pipeline: '查看执行明细与已选任务，按需单项重跑',
+    pipeline: '查看执行明细与已选任务，重新检查并按需执行单项',
     scheduler: '执行计划决定时间，任务选择决定范围',
     push: '选择推送通道，设置接收方式与通知事件',
     logs: '筛选运行记录，定位异常与执行结果',
@@ -526,6 +526,8 @@
           badgeTxt = 'PushPlus 已启用';
         } else if (push.kind === 'serverchan') {
           badgeTxt = 'Server酱 已启用';
+        } else if (push.kind === 'webhook') {
+          badgeTxt = 'Webhook 已启用';
         }
         setTextIfChanged(pushBadge, activeChs.length > 0 ? activeChs.slice(0, 2).join(' · ') : badgeTxt);
         if (pushBadge.className !== 'badge badge-violet') pushBadge.className = 'badge badge-violet';
@@ -589,7 +591,7 @@
           </div>
           <div class="step-right">
             <span class="reward-tag">${esc(st.reward)}</span>
-            ${canRerun ? `<button class="btn btn-secondary btn-sm" data-step="${esc(st.key)}" data-id="${esc(accountId)}">重跑</button>` : ''}
+            ${canRerun ? `<button class="btn btn-secondary btn-sm" data-step="${esc(st.key)}" data-id="${esc(accountId)}" title="重新检查任务状态；未完成时执行，已完成项不会强制重跑">重新检查/执行</button>` : ''}
           </div>
         </div>
       `;
@@ -763,6 +765,7 @@
       case 'pushplus':
       case 'serverchan':
       case 'server酱':
+      case 'webhook':
         return { label: '推送', cls: 'tag-push' };
       case '登录':
       case 'login':
@@ -1012,10 +1015,14 @@
 
   function openAddAccountModal() {
     openModal('添加华为云账号', `
-      <div class="inline-alert info">推荐直接点「Chrome 直接登录」，无需填账密即可在弹出窗口完成扫码/短信/账密登录并自动入库。</div>
+      <div class="inline-alert info">同一手机号关联多个华为云账号时，请填写唯一华为登录名，账号会分开保存会话。</div>
       <div class="field">
-        <label>华为云账号 / 手机号 / 邮箱（浏览器登录可留空）</label>
-        <input id="addPhoneInput" placeholder="例如：13800138000 或留空自动识别">
+        <label>手机号</label>
+        <input id="addPhoneInput" placeholder="例如：13800138000">
+      </div>
+      <div class="field">
+        <label>华为云登录名 / 用户名 / 邮箱</label>
+        <input id="addLoginAccountInput" placeholder="用于区分同手机号下的华为云账号">
       </div>
       <div class="field">
         <label>密码（可选）</label>
@@ -1028,13 +1035,14 @@
     `);
     $('mCloseBtn').onclick = closeModal;
     $('mChromeAddBtn').onclick = () => {
-      const id = $('addPhoneInput').value.trim();
+      const phone = $('addPhoneInput').value.trim();
+      const loginAccount = $('addLoginAccountInput').value.trim();
       const pwd = $('addPwdInput').value;
-      startChromeManualLogin(id, true, pwd);
+      startChromeManualLogin('', true, pwd, loginAccount, phone);
     };
   }
 
-  async function startChromeManualLogin(id, autoDetect, password = '') {
+  async function startChromeManualLogin(id, autoDetect, password = '', loginAccount = '', phone = '') {
     const plat = (state.overview && state.overview.app && state.overview.app.platform) || '';
     const isLinux = plat.startsWith('linux/');
     const vncBtn = isLinux
@@ -1053,6 +1061,8 @@
     try {
       const body = { id: id || '', auto_detect: !!autoDetect && !id };
       if (password) body.password = password;
+      if (loginAccount) body.login_account = loginAccount;
+      if (phone) body.phone = phone;
       const res = await api('/api/accounts/manual-login', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -1070,6 +1080,7 @@
         msgEl.className = 'inline-alert error';
         msgEl.textContent = '登录失败：' + e.message;
       }
+      toast('登录失败：' + e.message, 'err');
     }
   }
 
@@ -1376,7 +1387,7 @@
       const userNow = acc.gitcode_user || '';
       if (!userNow) {
         try {
-          const res = await api(`/api/accounts/gitcode/bindstate?id=${encodeURIComponent(acc.id)}`, { timeoutMs: 80000 });
+          const res = await api(`/api/accounts/gitcode/bindstate?id=${encodeURIComponent(acc.id)}`, { timeoutMs: 95000 });
           if (requestVersion === bindRefreshVersion && $('gcBindBox')) {
             box.innerHTML = renderBindBanner(res.state, res.msg, '', null);
             bindSiteEvents();
@@ -1402,7 +1413,7 @@
       const sites = ['hoh', 'aidev', 'harmony'];
       await Promise.allSettled(sites.map(async (siteKey) => {
         try {
-          const res = await api(`/api/accounts/gitcode/bindstate?id=${encodeURIComponent(acc.id)}&site=${siteKey}&round=${encodeURIComponent(round)}`, { timeoutMs: 80000 });
+          const res = await api(`/api/accounts/gitcode/bindstate?id=${encodeURIComponent(acc.id)}&site=${siteKey}&round=${encodeURIComponent(round)}`, { timeoutMs: 95000 });
           if (res.error) throw new Error(res.error);
           if (requestVersion !== bindRefreshVersion || !$('gcBindBox')) return;
           liveDetail[`${siteKey}_checking`] = false;
@@ -1515,24 +1526,64 @@
     select.value=taskPolicy.accountId;
     $('taskPolicyEmpty').classList.toggle('hidden',!!accounts.length);
     $('taskPolicyEditor').classList.toggle('hidden',!accounts.length);
-    $('taskPolicySave').disabled=!taskPolicy.loaded||taskPolicy.busy;
+    if(taskPolicy.loaded){renderTaskPolicy();}else{updateTaskPolicyActionButtons();}
+  }
+  function updateTaskPolicyActionButtons() {
+    const accounts=state.overview?.accounts||[];
+    const multi=accounts.length>1;
+    const saveBtn=$('taskPolicySave');
+    if(saveBtn){
+      saveBtn.disabled=!taskPolicy.loaded||taskPolicy.busy;
+      saveBtn.textContent=multi?'保存当前账号':'保存配置';
+    }
+    const applyAllBtn=$('taskPolicyApplyAll');
+    if(applyAllBtn){
+      applyAllBtn.classList.toggle('hidden',!multi);
+      applyAllBtn.disabled=!taskPolicy.loaded||taskPolicy.busy||!multi;
+      applyAllBtn.textContent=multi?`应用到全部账号 (${accounts.length})`:'应用到全部账号';
+    }
   }
   function renderTaskPolicy() {
     const groups=[['daily','每日任务'],['weekly','每周任务'],['monthly','每月任务']];
+    const accounts=state.overview?.accounts||[];
+    const currentAcc=accounts.find(a=>a.id===taskPolicy.accountId);
+    const currentLabel=currentAcc?(currentAcc.remark||currentAcc.username||currentAcc.id):taskPolicy.accountId;
     const count=taskPolicy.tasks.filter(t=>taskPolicy.enabled[t.key]).length;
     $('taskPolicyCards').innerHTML=groups.map(([cycle,label])=>{const tasks=taskPolicy.tasks.filter(t=>t.cycle===cycle);const n=tasks.filter(t=>taskPolicy.enabled[t.key]).length;return `<div class="card task-policy-card"><div class="card-header"><div><h3>${label}</h3><p class="card-sub">${n} / ${tasks.length} 已开启</p></div></div>${tasks.map(t=>`<label class="task-policy-row"><span><strong>${esc(t.label)}</strong><small>${esc(t.mode)} · ${esc(t.reward)}</small></span><span class="switch-toggle"><input type="checkbox" data-task-key="${esc(t.key)}" ${taskPolicy.enabled[t.key]?'checked':''} ${taskPolicy.busy?'disabled':''}><span class="switch-slider"></span></span></label>`).join('')}</div>`}).join('');
     $('taskPolicyEnabledSummary').textContent=`已开启 ${count} / ${taskPolicy.tasks.length} 项任务`;
-    $('taskPolicyEnabledDetail').textContent=groups.map(([c,l])=>`${l} ${taskPolicy.tasks.filter(t=>t.cycle===c&&taskPolicy.enabled[t.key]).length} 项`).join(' · ');
+    const cycleSummary=groups.map(([c,l])=>`${l} ${taskPolicy.tasks.filter(t=>t.cycle===c&&taskPolicy.enabled[t.key]).length} 项`).join(' · ');
+    $('taskPolicyEnabledDetail').textContent=(accounts.length>1&&currentLabel?`当前账号：${currentLabel} · `:'')+cycleSummary;
     $('taskPolicyPresetLabel').textContent=(taskPolicy.loaded && JSON.stringify(taskPolicy.enabled)!==JSON.stringify(taskPolicy.saved)?'有未保存更改 · ':'')+(count===taskPolicy.tasks.length?'当前：全部开启':count===2&&taskPolicy.enabled.daily_login&&taskPolicy.enabled.codearts_daily_sign?'当前：仅签到':'当前：自定义配置');
-    $('taskPolicySave').disabled=!taskPolicy.loaded||taskPolicy.busy;
+    updateTaskPolicyActionButtons();
     document.querySelectorAll('[data-task-key]').forEach(input=>input.onchange=()=>{taskPolicy.enabled[input.dataset.taskKey]=input.checked;renderTaskPolicy();});
   }
   async function loadTaskPolicy() {
     if(!taskPolicy.accountId)return;
     const id=taskPolicy.accountId,request=++taskPolicy.request;
-    taskPolicy.busy=true;taskPolicy.loaded=false;$('taskPolicySave').disabled=true;
+    taskPolicy.busy=true;taskPolicy.loaded=false;updateTaskPolicyActionButtons();
     const msg=$('taskPolicyMessage');msg.className='inline-alert info';msg.textContent='正在读取任务配置…';
     try{const res=await api(`/api/accounts/task-policy?id=${encodeURIComponent(id)}`);if(request!==taskPolicy.request)return;if(res.error)throw Error(res.error);taskPolicy.tasks=res.tasks;taskPolicy.enabled={...res.enabled};taskPolicy.saved={...res.enabled};taskPolicy.loaded=true;msg.className='inline-alert info hidden';}
+    catch(e){if(request===taskPolicy.request){msg.className='inline-alert error';msg.textContent=e.message;}}
+    finally{if(request===taskPolicy.request){taskPolicy.busy=false;renderTaskPolicy();}}
+  }
+  async function saveTaskPolicy(applyAll=false) {
+    if(!taskPolicy.loaded||taskPolicy.busy)return;
+    const id=taskPolicy.accountId,request=++taskPolicy.request;
+    const enabled={...taskPolicy.enabled};taskPolicy.busy=true;renderTaskPolicy();
+    const msg=$('taskPolicyMessage');
+    const payload=applyAll?{id,apply_all:true,enabled}:{id,enabled};
+    try{
+      const res=await api('/api/accounts/task-policy',{method:'POST',body:JSON.stringify(payload)});
+      if(res.error)throw Error(res.error);
+      if(request!==taskPolicy.request)return;
+      taskPolicy.saved={...enabled};
+      const appliedCount=res.applied_count||(state.overview?.accounts?.length||1);
+      msg.className='inline-alert ok';
+      msg.textContent=applyAll?`已将当前任务配置同步应用到全部 ${appliedCount} 个账号，后续执行按此配置生效。`:'任务配置已保存，后续执行按此配置生效。';
+      state.sigs.pipe='';state.sigs.overPipe='';
+      await refreshOverview();
+      toast(applyAll?`任务配置已应用到全部 ${appliedCount} 个账号`:'任务配置已保存','ok');
+    }
     catch(e){if(request===taskPolicy.request){msg.className='inline-alert error';msg.textContent=e.message;}}
     finally{if(request===taskPolicy.request){taskPolicy.busy=false;renderTaskPolicy();}}
   }
@@ -1547,15 +1598,8 @@
     if(preset==='custom')return;
     taskPolicy.tasks.forEach(t=>{taskPolicy.enabled[t.key]=preset==='all'?true:preset==='sign'?(t.key==='daily_login'||t.key==='codearts_daily_sign'):!t.gitcode;});renderTaskPolicy();
   });
-  $('taskPolicySave').onclick=async()=>{
-    if(!taskPolicy.loaded||taskPolicy.busy)return;
-    const id=taskPolicy.accountId,request=++taskPolicy.request;
-    const enabled={...taskPolicy.enabled};taskPolicy.busy=true;renderTaskPolicy();
-    const msg=$('taskPolicyMessage');
-    try{const res=await api('/api/accounts/task-policy',{method:'POST',body:JSON.stringify({id,enabled})});if(res.error)throw Error(res.error);if(request!==taskPolicy.request)return;taskPolicy.saved={...enabled};msg.className='inline-alert ok';msg.textContent='任务配置已保存，后续执行按此配置生效。';state.sigs.pipe='';state.sigs.overPipe='';await refreshOverview();toast('任务配置已保存','ok');}
-    catch(e){if(request===taskPolicy.request){msg.className='inline-alert error';msg.textContent=e.message;}}
-    finally{if(request===taskPolicy.request){taskPolicy.busy=false;renderTaskPolicy();}}
-  };
+  $('taskPolicySave').onclick=()=>saveTaskPolicy(false);
+  if($('taskPolicyApplyAll'))$('taskPolicyApplyAll').onclick=()=>saveTaskPolicy(true);
 
   // ===== Unified Cruise Scheduler =====
   async function loadScheduler() {
@@ -1739,7 +1783,7 @@
   });
 
   // ===== Push Config (Scheme A: Multi-Channel Split View) =====
-  const PUSH_CHANNELS = ['feishu', 'email', 'dingtalk', 'wecom', 'telegram', 'bark', 'pushplus', 'serverchan'];
+  const PUSH_CHANNELS = ['feishu', 'email', 'dingtalk', 'wecom', 'telegram', 'bark', 'pushplus', 'serverchan', 'webhook'];
   const EMAIL_PRESETS = {
     qq: { host: 'smtp.qq.com', port: 465, ssl_mode: 'ssl' },
     '163': { host: 'smtp.163.com', port: 465, ssl_mode: 'ssl' },
@@ -1854,6 +1898,7 @@
       const bark = res.bark || {};
       const pp = res.pushplus || {};
       const serverchan = res.serverchan || {};
+      const webhook = res.webhook || {};
       const ev = res.events || {};
 
       // One channel summary, independent of the selected form.
@@ -1947,6 +1992,28 @@
         : '当前 SendKey：尚未配置（留空保存保留原密钥）。';
       setChannelStatusBadges('serverchan', 'serverchanStatusBadge', !!serverchan.configured, !!serverchan.enabled);
 
+      // Generic Webhook
+      $('webhookEnabledCheck').checked = !!webhook.enabled;
+      const whMethod = ['POST', 'GET', 'PUT'].includes((webhook.method || '').toUpperCase()) ? webhook.method.toUpperCase() : 'POST';
+      $('webhookMethodSelect').value = whMethod;
+      $('webhookContentTypeSelect').value = ['json', 'form', 'text'].includes(webhook.content_type) ? webhook.content_type : 'json';
+      $('webhookBodyTemplateInput').value = webhook.body_template || '';
+      $('webhookUrlHint').textContent = webhook.has_url
+        ? `当前地址：${webhook.url_masked || '已保存'}（留空保存保留原地址）`
+        : '当前地址：尚未配置（留空保存保留原地址）';
+      $('webhookHeadersHint').textContent = webhook.has_headers
+        ? `已配置请求头：${webhook.headers_masked || '已保存'}（留空保存保留原配置）`
+        : '未配置自定义请求头（留空保存保留原配置）';
+      $('webhookClearHeadersWrap').classList.toggle('hidden', !webhook.has_headers);
+      $('webhookClearHeadersCheck').checked = false;
+      $('webhookSecretHint').textContent = webhook.has_secret
+        ? '当前状态：已配置 HMAC-SHA256 签名密钥（留空保留原密钥）'
+        : '未开启 HMAC-SHA256 签名（留空保存保留原密钥）';
+      $('webhookClearSecretWrap').classList.toggle('hidden', !webhook.has_secret);
+      $('webhookClearSecretCheck').checked = false;
+      syncWebhookMethodUI();
+      setChannelStatusBadges('webhook', 'webhookStatusBadge', !!webhook.configured, !!webhook.enabled);
+
       // Global events
       $('pushEventDoneCheck').checked = !!ev.task_done;
       $('pushEventFailCheck').checked = !!ev.task_fail;
@@ -1964,6 +2031,7 @@
           ['bark', bark.has_key && bark.enabled],
           ['pushplus', pp.has_token && pp.enabled],
           ['serverchan', serverchan.configured && serverchan.enabled],
+          ['webhook', webhook.configured && webhook.enabled],
         ];
         const firstOn = channelStates.find((x) => x[1]);
         selectPushChannel(firstOn ? firstOn[0] : 'feishu');
@@ -2150,6 +2218,42 @@
     await refreshOverview();
   });
 
+  function syncWebhookMethodUI() {
+    const isGet = $('webhookMethodSelect').value === 'GET';
+    $('webhookContentTypeGroup').classList.toggle('hidden', isGet);
+    $('webhookBodyGroup').classList.toggle('hidden', isGet);
+  }
+  $('webhookMethodSelect').addEventListener('change', syncWebhookMethodUI);
+
+  $('webhookForm').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/pushplus/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'webhook',
+        webhook: {
+          enabled: $('webhookEnabledCheck').checked,
+          url: $('webhookUrlInput').value.trim(),
+          method: $('webhookMethodSelect').value,
+          content_type: $('webhookContentTypeSelect').value,
+          body_template: $('webhookBodyTemplateInput').value.trim(),
+          headers: $('webhookHeadersInput').value.trim(),
+          clear_headers: $('webhookClearHeadersCheck').checked,
+          secret: $('webhookSecretInput').value.trim(),
+          clear_secret: $('webhookClearSecretCheck').checked,
+        },
+        events: readPushEventsPayload(),
+      }),
+    });
+    if (res.error) return toast(res.error, 'err');
+    $('webhookUrlInput').value = '';
+    $('webhookHeadersInput').value = '';
+    $('webhookSecretInput').value = '';
+    toast('通用 Webhook 配置已保存', 'ok');
+    await loadPushConfig();
+    await refreshOverview();
+  });
+
   $('btnSavePushEvents').addEventListener('click', async () => {
     const res = await api('/api/pushplus/save', {
       method: 'POST',
@@ -2171,6 +2275,7 @@
   $('btnTestBark').addEventListener('click', () => runPushTest('btnTestBark', 'bark', 'Bark 测试已发送'));
   $('btnTestPushPlus').addEventListener('click', () => runPushTest('btnTestPushPlus', 'pushplus', 'PushPlus 测试已发送'));
   $('btnTestServerchan').addEventListener('click', () => runPushTest('btnTestServerchan', 'serverchan', 'Server酱 测试推送已发送'));
+  $('btnTestWebhook').addEventListener('click', () => runPushTest('btnTestWebhook', 'webhook', 'Webhook 测试推送已发送'));
 
   async function clearPushChannel(channel, flagKey, label) {
     if (!confirm(`确认清空已保存的 ${label} 配置？`)) return;
@@ -2191,6 +2296,7 @@
   $('btnClearBark').addEventListener('click', () => clearPushChannel('bark', 'clear_bark', 'Bark'));
   $('btnClearPushPlus').addEventListener('click', () => clearPushChannel('pushplus', 'clear_pushplus', 'PushPlus'));
   $('btnClearServerchan').addEventListener('click', () => clearPushChannel('serverchan', 'clear_serverchan', 'Server酱'));
+  $('btnClearWebhook').addEventListener('click', () => clearPushChannel('webhook', 'clear_webhook', '通用 Webhook'));
 
   // ===== Logs View =====
   let loadedLogs = null;
@@ -2200,7 +2306,7 @@
   const logKeywords = {
     keepalive: /keepalive|保活|sso|自动登录|重登|巡检/i,
     daily: /daily|weekly|monthly|aidev|star|step|codearts|码道|单步|定时|任务|日常|周常|月度|展览馆|鸿蒙|签到|补齐/i,
-    push: /推送|bark|pushplus|飞书|邮箱|smtp|钉钉|企业微信|telegram|serverchan|server酱/i,
+    push: /推送|bark|pushplus|飞书|邮箱|smtp|钉钉|企业微信|telegram|serverchan|server酱|webhook/i,
   };
 
   function isLogIssue(entry) {

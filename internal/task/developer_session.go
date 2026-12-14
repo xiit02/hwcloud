@@ -87,7 +87,12 @@ func refreshDeveloperSession(sess *huawei.Session) error {
 			refreshed = true
 		}
 	}
-	if !refreshed && !strings.Contains(sess.CookieHeaderForURL(aidevBase+"/"), "_fr_ssid=") {
+	devCookieHdr := sess.CookieHeaderForURL(aidevBase + "/")
+	hasValidIdentity := refreshed ||
+		strings.Contains(devCookieHdr, "_fr_ssid=") ||
+		(strings.TrimSpace(resp.Request.URL.Query().Get("ticket")) != "" &&
+			(strings.Contains(devCookieHdr, "cbc-sid=") || strings.Contains(devCookieHdr, "SID=")))
+	if !hasValidIdentity {
 		return fmt.Errorf("开发者站未返回有效身份凭据，请通过浏览器恢复开发者站登录；不会据此注销华为云账号")
 	}
 	if len(captured) == 0 {

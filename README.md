@@ -14,13 +14,13 @@ Go 编写，内嵌 Web 控制台，支持 Windows 托盘运行与 Linux Docker �
 
 ## 核心特性
 
-- **多账号管理**：独立会话与浏览器 Profile，支持会话保活和自动重登。
+- **多账号管理**：独立会话与浏览器 Profile，支持会话保活和自动重登。同一手机号关联多个华为云账号时，可分别保存各账号的唯一华为登录名；自动重登按已保存身份选择账号，无法唯一匹配时保留人工处理。
 - **定时巡航**：每日主巡航、兜底补漏、周/月任务补齐与全跳过静默模式，无需另配系统定时任务。
-- **按账号选择任务**：在「定时巡航 → 任务选择」分别开关每日签到、浏览体验、GitCode 任务及每月作品发布等任务，支持“仅签到”“关闭 GitCode 任务”等快捷配置；保存后，一键执行、定时巡航和周月补齐统一跳过关闭项。旧账号默认保持原有任务启用状态，关闭项不计入失败和完成进度；单步重跑前也需先开启任务。
-- **GitCode 管理**：先验证账密再保存，独立核对 Agent、AI 云原生、鸿蒙三站 OAuth 绑定。
+- **按账号选择任务**：在「定时巡航 → 任务选择」分别开关每日签到、浏览体验、GitCode 任务及每月作品发布等任务，支持“仅签到”“关闭 GitCode 任务”等快捷配置及多账号一键 **「应用到全部账号」**；保存后，一键执行、定时巡航和周月补齐统一跳过关闭项。原有任务保持默认开启，码道签到需主动启用；关闭项不计入失败和完成进度。
+- **GitCode 管理**：先验证账密再保存，独立核对 Agent、AI 云原生、鸿蒙三站 OAuth 绑定，支持会话令牌缓存预热与断连重试。
 - **码道签到与积分**：可按账号启用码道每日签到；总览中分别显示成长中心积分和码道活动剩余积分，点击「刷新积分」更新当前账号的积分快照。
 - **界面与日志优化**：优化总览积分卡片的信息层级，并精简每日任务完成日志中的重复汇总。
-- **八种通知通道**：飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus、Server酱，支持独立启停和试发。
+- **九种通知通道**：飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus、Server酱、通用 Webhook（支持自定义方法/模板/请求头与 HMAC-SHA256 签名），支持独立启停和试发；统一区分完成、待同步、失败与待人工，突出异常明细，并分别展示成长中心及码道积分。待同步不代表平台已确认完成。
 - **跨平台部署**：Windows 托盘与开机自启；Linux Docker 内置 Chromium 和受登录保护的 noVNC。
 
 ---
@@ -39,7 +39,7 @@ Go 编写，内嵌 Web 控制台，支持 Windows 托盘运行与 Linux Docker �
 | 每日 | 码道每日签到 | ✅ | 按账号启用，积分独立显示 |
 | 每周 | Star Agent 实践代码仓 (+50) | ✅ | 需绑定 GitCode |
 | 每周 | 给 Agent 实践仓提 Issue (+60) | ✅ | 支持 `data/issue_feature.md` 自定义内容 |
-| 每周 | 鸿蒙云端实践案例 (+100) | ✅ | 使用免费体验版 |
+| 每周 | 鸿蒙云端实践案例 (+100) | ✅ | 使用免费体验版，按 35 天自动轮换不同案例 |
 | 每周 | 给 AI 云原生实践中心提 Issue (+60) | ✅ | 需绑定 GitCode |
 | 每月 | 作品展览馆发布作品 (+200) | ✅ | AI 创作与提交；审核结果以平台为准 |
 | 一次性 | Star Grape 开源仓 / ICT 创新赛 | ⚠️ | 涉及 GitHub 绑定或实名授权时需人工处理 |
@@ -54,7 +54,7 @@ Go 编写，内嵌 Web 控制台，支持 Windows 托盘运行与 Linux Docker �
 4. 首次访问设置本地管理员账号密码。
 5. 进入 **「账号与会话」→「+ 添加华为云账号」→「Chrome 直接登录」**，扫码或账密登录（建议勾选「信任此浏览器」）。
 6. 如需执行 Star / 提 Issue 任务，点击账号卡片的 **「GitCode」** 登录并核对华为云绑定状态。
-7. 如需掉线/日报通知，前往 **「通知推送」** 按需配置飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus 或 Server酱 并一键测试发送。
+7. 如需掉线/日报通知，前往 **「通知推送」** 按需配置飞书、邮箱 SMTP、钉钉、企业微信、Telegram、Bark、PushPlus、Server酱 或通用 Webhook 并一键测试发送。
 
 ---
 
@@ -145,8 +145,7 @@ go build ./cmd/... ./internal/...
 go test -count=1 ./cmd/... ./internal/...
 go vet ./cmd/... ./internal/...
 node --check internal/web/static/app.js
-node scripts/tests/empty-account.test.cjs
-node scripts/tests/gitcode-credentials.test.cjs
+node --test scripts/tests/*.test.cjs
 ```
 
 运行 `go test -race` 还需安装对应平台的 C 工具链。
@@ -161,7 +160,7 @@ node scripts/tests/gitcode-credentials.test.cjs
 维护者可用 Python 3 预览发布说明：
 
 ```bash
-python scripts/release_notes.py --tag v3.2.5 --repo xiit02/hwcloud --output release-notes.md
+python scripts/release_notes.py --tag v3.2.6 --repo xiit02/hwcloud --output release-notes.md
 ```
 
 ---

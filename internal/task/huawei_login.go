@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/playwright-community/playwright-go"
@@ -19,6 +20,7 @@ import (
 	"cloudgrow/internal/config"
 	"cloudgrow/internal/fsutil"
 	"cloudgrow/internal/huawei"
+	"cloudgrow/internal/textutil"
 )
 
 const probeLoginJS = `async () => {
@@ -70,41 +72,63 @@ func probeGrowUserFromContext(ctx playwright.BrowserContext, ua string) map[stri
 	byHost := map[string][]*http.Cookie{}
 	for _, c := range cookies {
 		host := strings.TrimPrefix(strings.TrimSpace(c.Domain), ".")
-		if host == "" { continue }
+		if host == "" {
+			continue
+		}
 		p := c.Path
-		if p == "" { p = "/" }
+		if p == "" {
+			p = "/"
+		}
 		hc := &http.Cookie{Name: c.Name, Value: c.Value, Domain: c.Domain, Path: p, Secure: c.Secure, HttpOnly: c.HttpOnly}
-		if c.Expires > 0 { hc.Expires = time.Unix(int64(c.Expires), 0) }
+		if c.Expires > 0 {
+			hc.Expires = time.Unix(int64(c.Expires), 0)
+		}
 		byHost[host] = append(byHost[host], hc)
 	}
 	for host, list := range byHost {
 		byPath := map[string][]*http.Cookie{}
-		for _, hc := range list { byPath[hc.Path] = append(byPath[hc.Path], hc) }
-		for p, grp := range byPath { jar.SetCookies(&url.URL{Scheme: "https", Host: host, Path: p}, grp) }
+		for _, hc := range list {
+			byPath[hc.Path] = append(byPath[hc.Path], hc)
+		}
+		for p, grp := range byPath {
+			jar.SetCookies(&url.URL{Scheme: "https", Host: host, Path: p}, grp)
+		}
 	}
 	client := &http.Client{
 		Jar: jar, Timeout: 8 * time.Second,
 		Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}},
 	}
 	req, err := http.NewRequest(http.MethodGet, huawei.GrowAPIBase+"/user/info", nil)
-	if err != nil { return nil }
-	if ua == "" { ua = config.DefaultUA }
+	if err != nil {
+		return nil
+	}
+	if ua == "" {
+		ua = config.DefaultUA
+	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Origin", huawei.GrowBase)
 	req.Header.Set("Referer", huawei.GrowBase+"/")
 	resp, err := client.Do(req)
-	if err != nil { return nil }
+	if err != nil {
+		return nil
+	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK { return nil }
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<18))
 	var env struct {
 		Code int            `json:"code"`
 		Data map[string]any `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &env); err != nil || env.Code != 0 || len(env.Data) == 0 { return nil }
+	if err := json.Unmarshal(raw, &env); err != nil || env.Code != 0 || len(env.Data) == 0 {
+		return nil
+	}
 	for _, k := range []string{"domain_name", "iam_name", "id"} {
-		if s, ok := env.Data[k].(string); ok && strings.TrimSpace(s) != "" { return env.Data }
+		if s, ok := env.Data[k].(string); ok && strings.TrimSpace(s) != "" {
+			return env.Data
+		}
 	}
 	return nil
 }
@@ -129,7 +153,9 @@ var syncSkipDirs = map[string]bool{
 }
 
 func SyncStateDir(srcDir, dstDir string) error {
-	if filepath.Clean(srcDir) == filepath.Clean(dstDir) { return nil }
+	if filepath.Clean(srcDir) == filepath.Clean(dstDir) {
+		return nil
+	}
 	// 目标目录不存在时直接原子重命名（毫秒级）。
 	if _, err := os.Stat(dstDir); os.IsNotExist(err) {
 		if err := os.MkdirAll(filepath.Dir(dstDir), 0o755); err == nil {
@@ -138,7 +164,9 @@ func SyncStateDir(srcDir, dstDir string) error {
 			}
 		}
 	}
-	if err := os.MkdirAll(dstDir, 0o755); err != nil { return err }
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
 	// 目标已存在（重登/同名覆盖）：对 browser_profile 整体原子切换，避免逐个写上百个 Chrome 文件。
 	srcProf := filepath.Join(srcDir, "browser_profile")
 	dstProf := filepath.Join(dstDir, "browser_profile")
@@ -147,23 +175,38 @@ func SyncStateDir(srcDir, dstDir string) error {
 		_ = os.Rename(srcProf, dstProf)
 	}
 	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil { return nil }
+		if err != nil {
+			return nil
+		}
 		rel, err := filepath.Rel(srcDir, path)
-		if err != nil || rel == "." { return nil }
+		if err != nil || rel == "." {
+			return nil
+		}
 		base := filepath.Base(rel)
 		if info.IsDir() && syncSkipDirs[base] {
 			return filepath.SkipDir
 		}
-		if strings.HasPrefix(base, "Singleton") || base == "lockfile" || base == "LOCK" { return nil }
-		target := filepath.Join(dstDir, rel)
-		if info.IsDir() { _ = os.MkdirAll(target, 0o755); return nil }
-		data, rerr := os.ReadFile(path)
-		if rerr != nil {
-			if rel == "cookies.json" { return rerr }
+		if strings.HasPrefix(base, "Singleton") || base == "lockfile" || base == "LOCK" {
 			return nil
 		}
-		if werr := os.MkdirAll(filepath.Dir(target), 0o755); werr != nil { return nil }
-		if werr := fsutil.WriteFileAtomic(target, data, 0o600); werr != nil && rel == "cookies.json" { return werr }
+		target := filepath.Join(dstDir, rel)
+		if info.IsDir() {
+			_ = os.MkdirAll(target, 0o755)
+			return nil
+		}
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			if rel == "cookies.json" {
+				return rerr
+			}
+			return nil
+		}
+		if werr := os.MkdirAll(filepath.Dir(target), 0o755); werr != nil {
+			return nil
+		}
+		if werr := fsutil.WriteFileAtomic(target, data, 0o600); werr != nil && rel == "cookies.json" {
+			return werr
+		}
 		return nil
 	})
 }
@@ -251,7 +294,7 @@ func LoginHuawei(timeoutSec int) error {
 // ChromeAutoLoginResult captures the outcome of an unattended Chrome password login attempt.
 type ChromeAutoLoginResult struct {
 	OK          bool     `json:"ok"`
-	Stage       string   `json:"stage"` // done | wrong_password | slider_failed | need_sms | need_manual | form_not_found | login_timeout
+	Stage       string   `json:"stage"`          // done | wrong_password | slider_failed | need_sms | need_manual | form_not_found | login_timeout
 	Mode        string   `json:"mode,omitempty"` // sso_auto | password_submit
 	Username    string   `json:"username,omitempty"`
 	Message     string   `json:"message,omitempty"`
@@ -269,6 +312,85 @@ func resolveHuaweiUA(page playwright.Page) string {
 	return config.DefaultUA
 }
 
+func huaweiPersonalUsername(personal map[string]any) string {
+	for _, key := range []string{"domain_name", "iam_name", "memAlias", "memName", "username", "id"} {
+		if value, ok := personal[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return "未知用户"
+}
+
+func huaweiExpectedUsername(username string) string {
+	username = strings.TrimSpace(username)
+	if username == "未知用户" || textutil.LooksLikePhone(username) {
+		return ""
+	}
+	return username
+}
+
+func validateHuaweiLoginIdentity(personal map[string]any, expectedUsername string) error {
+	expectedUsername = huaweiExpectedUsername(expectedUsername)
+	if expectedUsername != "" && huaweiPersonalUsername(personal) != expectedUsername {
+		return fmt.Errorf("登录身份与预期华为账号不一致，未保存会话，请手动核对账号")
+	}
+	return nil
+}
+
+func uniqueHuaweiAccountMatch(expectedUsername string, visibleNames []string) int {
+	expectedUsername = huaweiExpectedUsername(expectedUsername)
+	if expectedUsername == "" {
+		return -1
+	}
+	match := -1
+	for i, name := range visibleNames {
+		if strings.TrimSpace(name) == expectedUsername {
+			if match >= 0 {
+				return -1
+			}
+			match = i
+		}
+	}
+	return match
+}
+
+func selectHuaweiLoginAccount(page playwright.Page, expectedUsername string) bool {
+	expectedUsername = huaweiExpectedUsername(expectedUsername)
+	if expectedUsername == "" {
+		return false
+	}
+	var candidates []playwright.Locator
+	var names []string
+	seen := map[playwright.Frame]bool{}
+	for _, frame := range append([]playwright.Frame{page.MainFrame()}, page.Frames()...) {
+		if frame == nil || seen[frame] {
+			continue
+		}
+		seen[frame] = true
+		items, err := frame.GetByText(expectedUsername, playwright.FrameGetByTextOptions{Exact: playwright.Bool(true)}).All()
+		if err != nil {
+			return false
+		}
+		for _, item := range items {
+			visible, err := item.IsVisible()
+			if err != nil {
+				return false
+			}
+			if !visible {
+				continue
+			}
+			text, err := item.InnerText()
+			if err != nil {
+				return false
+			}
+			candidates = append(candidates, item)
+			names = append(names, text)
+		}
+	}
+	match := uniqueHuaweiAccountMatch(expectedUsername, names)
+	return match >= 0 && candidates[match].Click(playwright.LocatorClickOptions{Timeout: playwright.Float(5000)}) == nil
+}
+
 func finalizeHuaweiBrowserLogin(ctx playwright.BrowserContext, page playwright.Page, ua, preCapturedSid string, personal map[string]any) (string, error) {
 	if err := browser.SaveContextCookies(ctx, config.CookieFile()); err != nil {
 		return "", err
@@ -279,7 +401,7 @@ func finalizeHuaweiBrowserLogin(ctx playwright.BrowserContext, page playwright.P
 		if err := SaveHwidSid(sid); err != nil {
 			fmt.Printf("[!] hwid_cas_sid 保存失败：%v\n", err)
 		} else {
-			fmt.Printf("[+] hwid_cas_sid 已保存：%s...\n", sid[:min(24, len(sid))])
+			fmt.Println("[+] hwid_cas_sid 已保存")
 		}
 	}
 
@@ -293,25 +415,77 @@ func finalizeHuaweiBrowserLogin(ctx playwright.BrowserContext, page playwright.P
 		_ = fsutil.WriteFileAtomic(config.MetaFile(), data, 0o600)
 	}
 
-	username := ""
-	for _, key := range []string{"domain_name", "iam_name", "memAlias", "memName", "username", "id"} {
-		if v, ok := personal[key].(string); ok && v != "" {
-			username = v
-			break
-		}
-	}
-	if username == "" {
-		username = "未知用户"
-	}
-	return username, nil
+	return huaweiPersonalUsername(personal), nil
 }
 
 func isHuaweiLoginURL(u string) bool {
 	lu := strings.ToLower(strings.TrimSpace(u))
 	return strings.Contains(lu, "auth.huaweicloud.com") ||
-		strings.Contains(lu, "id1.cloud.huawei.com") ||
+		strings.Contains(lu, ".cloud.huawei.com") ||
 		strings.Contains(lu, "uniportal") ||
 		strings.Contains(lu, "/authui/")
+}
+
+func huaweiIntlLoginURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		if strings.Contains(raw, "site=") {
+			return raw
+		}
+		sep := "?"
+		if strings.Contains(raw, "?") {
+			sep = "&"
+		}
+		return raw + sep + "site=intl"
+	}
+	q := u.Query()
+	q.Set("site", "intl")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func isHuaweiIDMainlandSDKURL(raw string) bool {
+	lu := strings.ToLower(strings.TrimSpace(raw))
+	return strings.Contains(lu, "id1.cloud.huawei.com") &&
+		(strings.Contains(lu, "hwidjssdk") || strings.Contains(lu, "unifiedidmportal"))
+}
+
+func watchHuaweiMainlandSDKFailure(ctx playwright.BrowserContext) func() bool {
+	var failed atomic.Bool
+	ctx.OnRequestFailed(func(req playwright.Request) {
+		if isHuaweiIDMainlandSDKURL(req.URL()) {
+			failed.Store(true)
+		}
+	})
+	return failed.Load
+}
+
+func isHuaweiQRInProgress(page playwright.Page) bool {
+	v, err := page.Evaluate(`() => {
+		const txt = (document.body && document.body.innerText) || '';
+		return txt.includes('请在手机上确认') || txt.includes('扫码成功') || txt.includes('已扫描') || txt.includes('正在登录');
+	}`)
+	if err != nil {
+		return false
+	}
+	ok, _ := v.(bool)
+	return ok
+}
+
+func isHuaweiLoginSDKReady(page playwright.Page) bool {
+	v, err := page.Evaluate(`() => {
+		if (typeof window.hwidSDK === 'object' && window.hwidSDK) return true;
+		for (const el of document.querySelectorAll('.hwidsdk_mudule input, input[type="password"]')) {
+			const r = el.getBoundingClientRect();
+			if (r.width > 40 && r.height > 16) return true;
+		}
+		return false;
+	}`)
+	if err != nil {
+		return false
+	}
+	ok, _ := v.(bool)
+	return ok
 }
 
 func humanFillInput(loc playwright.Locator, val string) error {
@@ -363,8 +537,83 @@ func tryClickTrustConfirm(page playwright.Page) bool {
 	return false
 }
 
+func submitHuaweiLoginForm(formFrame playwright.Frame, userLoc, pwdLoc playwright.Locator, loginID, password string) (bool, string, error) {
+	time.Sleep(400 * time.Millisecond)
+	if err := humanFillInput(userLoc, loginID); err != nil {
+		return false, "", fmt.Errorf("填写账号失败: %w", err)
+	}
+	time.Sleep(350 * time.Millisecond)
+	if err := humanFillInput(pwdLoc, password); err != nil {
+		return false, "", fmt.Errorf("填写密码失败: %w", err)
+	}
+	time.Sleep(450 * time.Millisecond)
+
+	// 仅勾选登录表单中未勾选的协议同意复选框
+	_, _ = formFrame.Evaluate(`() => {
+		const boxes = document.querySelectorAll('input[type="checkbox"]');
+		for (const cb of boxes) {
+			if (!cb.checked && cb.offsetParent !== null) {
+				const txt = (cb.closest('label, div, form')?.innerText || '').trim();
+				if (/同意|协议|隐私/.test(txt)) cb.click();
+			}
+		}
+	}`)
+	time.Sleep(250 * time.Millisecond)
+
+	for _, sel := range []string{
+		`#btn_submit`,
+		`#loginBtn`,
+		`button[ht="btn_pwdlogin_submit"]`,
+		`.hwid-login-btn`,
+		`.hwid-btn-primary:not(.hwid-disabled):has-text("登录")`,
+		`.hwid-btn-primary:not(.hwid-disabled):has-text("Log In")`,
+		`.hwid-btn.hwid-btn-primary:not(.hwid-disabled)`,
+		`.hwid-btn:has-text("登录")`,
+		`.hwid-btn:has-text("Log In")`,
+		`[role="button"]:has-text("登录")`,
+		`button:has-text("登录")`,
+		`button:has-text("Log In")`,
+		`input[type="submit"]`,
+		`button[type="submit"]`,
+	} {
+		btn := formFrame.Locator(sel).First()
+		if vis, _ := btn.IsVisible(); vis {
+			if err := btn.Click(); err == nil {
+				return true, sel, nil
+			}
+		}
+	}
+	_ = pwdLoc.Press("Enter")
+	return false, "", nil
+}
+
+func prefillHuaweiPhoneInput(page playwright.Page, phone string) bool {
+	sels := []string{
+		`input[placeholder*="手机号"]`,
+		`input[type="tel"]`,
+		`input[ht*="phone"]`,
+	}
+	frames := append([]playwright.Frame{page.MainFrame()}, page.Frames()...)
+	seen := map[playwright.Frame]bool{}
+	for _, fr := range frames {
+		if fr == nil || seen[fr] {
+			continue
+		}
+		seen[fr] = true
+		for _, sel := range sels {
+			loc := fr.Locator(sel).First()
+			if vis, _ := loc.IsVisible(); vis {
+				if err := humanFillInput(loc, phone); err == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ChromePasswordLogin 使用持久化 Chrome Profile 与已保存账密执行无人值守自动重登。
-func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLoginResult, error) {
+func ChromePasswordLogin(loginID, password string, headless bool, expectedUsername string) (*ChromeAutoLoginResult, error) {
 	loginID = strings.TrimSpace(loginID)
 	steps := []string{}
 	addStep := func(s string) {
@@ -422,6 +671,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 		return res, nil
 	}
 
+	mainlandSDKFailed := watchHuaweiMainlandSDKFailure(ctx)
 	addStep("打开华为云登录入口")
 	if _, err := page.Goto(huawei.GrowLoginURL, playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
@@ -430,11 +680,17 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 		return nil, err
 	}
 	ua := resolveHuaweiUA(page)
+	finalize := func(personal map[string]any, capturedSid string) (string, error) {
+		if err := validateHuaweiLoginIdentity(personal, expectedUsername); err != nil {
+			return "", err
+		}
+		return finalizeHuaweiBrowserLogin(ctx, page, ua, capturedSid, personal)
+	}
 
 	// 给持久化 Chrome Profile 一个短暂窗口看是否直接 SSO 跳转登录成功。
 	for i := 0; i < 4; i++ {
 		if m := probeLoginPage(page); m != nil {
-			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, "", m)
+			uname, ferr := finalize(m, "")
 			if ferr != nil {
 				return nil, ferr
 			}
@@ -451,7 +707,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 		}
 		if !isHuaweiLoginURL(page.URL()) {
 			if m := probeGrowUserFromContext(ctx, ua); m != nil {
-				uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, "", m)
+				uname, ferr := finalize(m, "")
 				if ferr != nil {
 					return nil, ferr
 				}
@@ -472,10 +728,19 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 
 	addStep("查找华为云账号/密码输入框")
 	userLoc, pwdLoc, formFrame := findHuaweiLoginInputs(page, 12*time.Second)
+	if (userLoc == nil || pwdLoc == nil) && isHuaweiLoginURL(page.URL()) && (mainlandSDKFailed() || !isHuaweiLoginSDKReady(page)) {
+		addStep("华为账号国内登录组件加载受阻，自动切换海外节点（site=intl）重试")
+		if _, gerr := page.Goto(huaweiIntlLoginURL(huawei.GrowLoginURL), playwright.PageGotoOptions{
+			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+			Timeout:   playwright.Float(45000),
+		}); gerr == nil {
+			userLoc, pwdLoc, formFrame = findHuaweiLoginInputs(page, 25*time.Second)
+		}
+	}
 	if userLoc == nil || pwdLoc == nil {
 		// 等待输入框期间如果页面其实已经自动 SSO 跳回成长中心了，按成功收尾
 		if m := probeLoginPage(page); m != nil {
-			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, "", m)
+			uname, ferr := finalize(m, "")
 			if ferr != nil {
 				return nil, ferr
 			}
@@ -500,57 +765,11 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 	}
 
 	addStep("已定位账密输入框，开始拟人化输入")
-	time.Sleep(650 * time.Millisecond)
-	if err := humanFillInput(userLoc, loginID); err != nil {
-		return failWithDiag(&ChromeAutoLoginResult{OK: false, Stage: "form_not_found", Message: "填写账号失败: " + err.Error()})
-	}
-	time.Sleep(450 * time.Millisecond)
-	if err := humanFillInput(pwdLoc, password); err != nil {
-		return failWithDiag(&ChromeAutoLoginResult{OK: false, Stage: "form_not_found", Message: "填写密码失败: " + err.Error()})
-	}
-	time.Sleep(600 * time.Millisecond)
-
-	// 仅勾选登录表单中未勾选的协议同意复选框
-	_, _ = formFrame.Evaluate(`() => {
-		const boxes = document.querySelectorAll('input[type="checkbox"]');
-		for (const cb of boxes) {
-			if (!cb.checked && cb.offsetParent !== null) {
-				const txt = (cb.closest('label, div, form')?.innerText || '').trim();
-				if (/同意|协议|隐私/.test(txt)) cb.click();
-			}
-		}
-	}`)
-	time.Sleep(250 * time.Millisecond)
-
-	submitted := false
-	submittedSel := ""
-	for _, sel := range []string{
-		`#btn_submit`,
-		`#loginBtn`,
-		`button[ht="btn_pwdlogin_submit"]`,
-		`.hwid-login-btn`,
-		`.hwid-btn-primary:not(.hwid-disabled):has-text("登录")`,
-		`.hwid-btn-primary:not(.hwid-disabled):has-text("Log In")`,
-		`.hwid-btn.hwid-btn-primary:not(.hwid-disabled)`,
-		`.hwid-btn:has-text("登录")`,
-		`.hwid-btn:has-text("Log In")`,
-		`[role="button"]:has-text("登录")`,
-		`button:has-text("登录")`,
-		`button:has-text("Log In")`,
-		`input[type="submit"]`,
-		`button[type="submit"]`,
-	} {
-		btn := formFrame.Locator(sel).First()
-		if vis, _ := btn.IsVisible(); vis {
-			if err := btn.Click(); err == nil {
-				submitted = true
-				submittedSel = sel
-				break
-			}
-		}
+	submitted, submittedSel, serr := submitHuaweiLoginForm(formFrame, userLoc, pwdLoc, loginID, password)
+	if serr != nil {
+		return failWithDiag(&ChromeAutoLoginResult{OK: false, Stage: "form_not_found", Message: serr.Error()})
 	}
 	if !submitted {
-		_ = pwdLoc.Press("Enter")
 		addStep("未命中显式提交按钮，已尝试回车提交并等待跳转")
 	} else {
 		addStep("已提交账密（" + submittedSel + "），等待华为云跳转与校验响应")
@@ -562,6 +781,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 	deadline := time.Now().Add(35 * time.Second)
 	lastBlockerStage := ""
 	blockerHits := 0
+	accountSelected := false
 	var capturedSid string
 	for time.Now().Before(deadline) {
 		if page.IsClosed() {
@@ -573,7 +793,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 			}
 		}
 		if m := probeLoginPage(page); m != nil {
-			uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, capturedSid, m)
+			uname, ferr := finalize(m, capturedSid)
 			if ferr != nil {
 				return nil, ferr
 			}
@@ -590,7 +810,7 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 		}
 		if !isHuaweiLoginURL(page.URL()) {
 			if m := probeGrowUserFromContext(ctx, ua); m != nil {
-				uname, ferr := finalizeHuaweiBrowserLogin(ctx, page, ua, capturedSid, m)
+				uname, ferr := finalize(m, capturedSid)
 				if ferr != nil {
 					return nil, ferr
 				}
@@ -626,6 +846,14 @@ func ChromePasswordLogin(loginID, password string, headless bool) (*ChromeAutoLo
 				}
 				// 对滑块/短信/多账号要求连续两次命中（约 1.2s），避免单帧过渡状态误杀
 				if blockerHits >= 2 {
+					if !accountSelected && strings.HasPrefix(blocker.MatchedRule, "multi_account:") && selectHuaweiLoginAccount(page, expectedUsername) {
+						accountSelected = true
+						lastBlockerStage = ""
+						blockerHits = 0
+						addStep("已精确选择保存的华为账号，等待登录结果")
+						time.Sleep(1200 * time.Millisecond)
+						continue
+					}
 					addStep("确认触发拦截：" + blocker.Stage + "（" + blocker.MatchedRule + "）")
 					return failWithDiag(blocker)
 				}
@@ -661,6 +889,7 @@ func findHuaweiLoginInputs(page playwright.Page, wait time.Duration) (playwright
 		`#userNameInput`,
 		`input[name="userName"]`,
 		`input[placeholder*="华为账号"]`,
+		`input[placeholder*="账号"]`,
 		`input[placeholder*="手机号"]`,
 		`input[placeholder*="邮箱"]`,
 		`input[placeholder*="用户名"]`,
@@ -956,6 +1185,15 @@ func inspectHuaweiLoginBlocker(page playwright.Page) *ChromeAutoLoginResult {
 // LoginHuaweiUser 与 LoginHuawei 相同，但成功时额外返回登录成功的用户名。
 // 面板的手动登录用它在响应里回显用户名，便于核对登的是哪个号。
 func LoginHuaweiUser(timeoutSec int) (string, error) {
+	return LoginHuaweiUserWithPrefill(timeoutSec, "", "")
+}
+
+// LoginHuaweiUserWithPrefill 打开可见 Chrome 登录华为云；
+// 当调用方提供了账号（及可选密码）时，登录组件就绪后会自动切到对应表单并预填（有密码时自动点击登录），
+// 若遇滑块/短信/二次校验则继续保持窗口等待用户手动完成。
+func LoginHuaweiUserWithPrefill(timeoutSec int, loginID, password string) (string, error) {
+	loginID = strings.TrimSpace(loginID)
+	password = strings.TrimSpace(password)
 	if err := browser.EnsureDriver(); err != nil {
 		return "", err
 	}
@@ -965,15 +1203,15 @@ func LoginHuaweiUser(timeoutSec int) (string, error) {
 	}
 	defer pw.Stop()
 
-	if err := os.MkdirAll(config.HuaweiProfileDir(), 0o755); err != nil {
+	profileDir := config.HuaweiProfileDir()
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
 		return "", err
 	}
-	ctx, err := browser.LaunchPersistent(pw, config.HuaweiProfileDir(), false)
+	ctx, err := browser.LaunchPersistent(pw, profileDir, false)
 	if err != nil {
 		return "", err
 	}
 	defer ctx.Close()
-	// 先注入已保存的 cookie，会话仍有效时无需再次手动登录
 	_ = browser.SeedCookies(ctx, config.CookieFile())
 
 	var page playwright.Page
@@ -985,9 +1223,16 @@ func LoginHuaweiUser(timeoutSec int) (string, error) {
 			return "", err
 		}
 	}
+	mainlandSDKFailed := watchHuaweiMainlandSDKFailure(ctx)
 	if _, err := page.Goto(huawei.GrowLoginURL, playwright.PageGotoOptions{WaitUntil: playwright.WaitUntilStateDomcontentloaded}); err != nil {
 		return "", err
 	}
+	loginOpenedAt := time.Now()
+	switchedIntl := false
+	prefilled := false
+	autoSubmitted := false
+	var autoSubmittedAt time.Time
+	wrongPwdHits := 0
 	ua := resolveHuaweiUA(page)
 
 	fmt.Println("[*] 浏览器已打开，请在窗口内完成华为云登录（账号密码 / 短信 / 扫码均可）。")
@@ -1013,6 +1258,64 @@ func LoginHuaweiUser(timeoutSec int) (string, error) {
 					personal = m
 					break
 				}
+			}
+			// 海外代理/海外服务器访问 id1.cloud.huawei.com 常出现连接重置导致右侧表单空白：
+			// 仅在尚未扫码且登录尚未生效时，检测到 id1 失败或 5 秒内未挂载完成才自动切换 site=intl，避免打断/闪现扫码登录。
+			if !switchedIntl && !strings.Contains(strings.ToLower(curURL), "site=intl") &&
+				(mainlandSDKFailed() || (time.Since(loginOpenedAt) >= 5*time.Second && !isHuaweiLoginSDKReady(page))) {
+				if m := probeGrowUserFromContext(ctx, ua); m != nil {
+					personal = m
+					break
+				}
+				if !isHuaweiQRInProgress(page) && isHuaweiLoginURL(page.URL()) {
+					switchedIntl = true
+					fmt.Println("[*] 检测到华为账号国内登录组件（id1）加载受阻，自动切换海外节点（site=intl）…")
+					_, _ = page.Goto(huaweiIntlLoginURL(huawei.GrowLoginURL), playwright.PageGotoOptions{
+						WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+						Timeout:   playwright.Float(45000),
+					})
+					continue
+				}
+			}
+			// 若用户在弹窗里填写了账号/密码，登录组件就绪后自动填表（有密码时自动点击登录），避免重复手动输入
+			if !prefilled && loginID != "" && isHuaweiLoginSDKReady(page) && !isHuaweiQRInProgress(page) {
+				if password != "" {
+					if userLoc, pwdLoc, formFrame := findHuaweiLoginInputs(page, 2500*time.Millisecond); userLoc != nil && pwdLoc != nil && formFrame != nil {
+						prefilled = true
+						if _, _, serr := submitHuaweiLoginForm(formFrame, userLoc, pwdLoc, loginID, password); serr == nil {
+							autoSubmitted = true
+							autoSubmittedAt = time.Now()
+							fmt.Println("[*] 已自动填入华为云账号密码并点击登录，如出现滑块或短信验证请在窗口内完成。")
+						}
+					}
+				} else if textutil.LooksLikePhone(loginID) {
+					if prefillHuaweiPhoneInput(page, loginID) {
+						prefilled = true
+						fmt.Println("[*] 已自动填入手机号，可直接获取验证码或扫码登录。")
+					}
+				} else {
+					if userLoc, _, _ := findHuaweiLoginInputs(page, 2500*time.Millisecond); userLoc != nil {
+						if err := humanFillInput(userLoc, loginID); err == nil {
+							prefilled = true
+							fmt.Println("[*] 已自动填入华为云账号，请输入密码或扫码登录。")
+						}
+					}
+				}
+			}
+			// 自动提交账密后若华为云页面明确提示账号/密码错误或锁定，立即关闭窗口并返回明确错误给面板；
+			// 滑块/短信/多账号选择则继续保持窗口等待用户在页面完成。
+			if autoSubmitted && time.Since(autoSubmittedAt) >= 1200*time.Millisecond {
+				if blocker := inspectHuaweiLoginBlocker(page); blocker != nil && blocker.Stage == "wrong_password" {
+					wrongPwdHits++
+					if wrongPwdHits >= 2 {
+						return "", fmt.Errorf("华为云账号或密码错误，请核对后重试")
+					}
+				} else {
+					wrongPwdHits = 0
+				}
+			}
+			if prefilled && i%3 == 0 {
+				_ = tryClickTrustConfirm(page)
 			}
 		} else {
 			if m := probeGrowUserFromContext(ctx, ua); m != nil {

@@ -65,6 +65,17 @@ func TestFeishuSignCardTextAndErrorSanitization(t *testing.T) {
 	if hdr["template"] != "red" {
 		t.Fatalf("expected red alert template, got %v", hdr["template"])
 	}
+	if err := sendFeishu(cfg, "每日任务 已提交，等待同步", "账号：fixture\n任务结果：完成 1 · 待同步 1 · 失败 0\n⏳ Star：等待平台确认", false); err != nil {
+		t.Fatal(err)
+	}
+	card = captured["card"].(map[string]any)
+	if card["header"].(map[string]any)["template"] != "orange" {
+		t.Fatal("waiting card must be orange")
+	}
+	elements := card["elements"].([]any)
+	if _, ok := elements[0].(map[string]any)["fields"]; !ok {
+		t.Fatal("missing two-column card summary")
+	}
 
 	// Plain text mode
 	captured = nil
@@ -394,7 +405,7 @@ func TestMultiChannelAPISaveGetMaskTestAndNotifyJobDone(t *testing.T) {
 			t.Fatalf("expected channel %s hit=1, got %v", ch, hits)
 		}
 	}
-	if !strings.Contains(smtpTitle, "520") || !strings.Contains(smtpBody, "每日巡航 成功") {
+	if !strings.Contains(smtpTitle, "每日巡航 执行成功（无任务明细）") || !strings.Contains(smtpBody, "任务结果：执行成功（无任务明细）") {
 		t.Fatalf("unexpected smtp message: title=%q body=%q", smtpTitle, smtpBody)
 	}
 

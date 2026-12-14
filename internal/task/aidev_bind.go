@@ -1,6 +1,9 @@
 package task
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,10 +11,70 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"cloudgrow/internal/huawei"
 )
+
+type aidevCachedToken struct {
+	token     string
+	expiresAt time.Time
+}
+
+type aidevTokenSlot struct {
+	mu     sync.Mutex
+	cached aidevCachedToken
+}
+
+var aidevTokenCache sync.Map
+
+func aidevCookieCacheKey(cookie string) string {
+	sum := sha256.Sum256([]byte(aidevEndpointBase + "\n" + strings.TrimSpace(cookie)))
+	return hex.EncodeToString(sum[:])
+}
+
+func parseJWTExpiry(tok string) time.Time {
+	parts := strings.Split(strings.TrimSpace(tok), ".")
+	if len(parts) < 2 {
+		return time.Time{}
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return time.Time{}
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if json.Unmarshal(raw, &claims) != nil || claims.Exp <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(claims.Exp, 0)
+}
+
+func aidevSlotForCookie(cookie string) *aidevTokenSlot {
+	key := aidevCookieCacheKey(cookie)
+	v, _ := aidevTokenCache.LoadOrStore(key, &aidevTokenSlot{})
+	return v.(*aidevTokenSlot)
+}
+
+// WarmAidevSession 在后台预热开发者站身份与 AI 云原生会话 token（1 小时有效），
+// 让用户打开三站绑定弹窗或点 OAuth 绑定时无需干等 20+ 秒的 eui-session。
+func WarmAidevSession(stateDir string) {
+	if strings.TrimSpace(stateDir) == "" {
+		return
+	}
+	sess, err := PreparePracticeSession(stateDir)
+	if err != nil || sess == nil {
+		return
+	}
+	c, err := newAidevClient(sess)
+	if err != nil {
+		return
+	}
+	c.http.Timeout = 40 * time.Second
+	_, _ = c.accessToken()
+}
 
 func formatAidevCallErr(prefix string, err error) error {
 	var ne net.Error
@@ -30,6 +93,23 @@ func formatAidevStatusErr(prefix string, st int, raw []byte) error {
 }
 
 func (c *aidevClient) accessToken() (string, error) {
+	return c.accessTokenMode(false)
+}
+
+func (c *aidevClient) accessTokenForce() (string, error) {
+	return c.accessTokenMode(true)
+}
+
+func (c *aidevClient) accessTokenMode(forceRefresh bool) (string, error) {
+	slot := aidevSlotForCookie(c.cookie)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+
+	now := time.Now()
+	if !forceRefresh && slot.cached.token != "" && now.Before(slot.cached.expiresAt) {
+		return slot.cached.token, nil
+	}
+
 	// Session bootstrap is safe to repeat, unlike OAuth callback submission.
 	// Retry transient gateway failures once, with a bounded per-request timeout.
 	var st int
@@ -63,7 +143,33 @@ func (c *aidevClient) accessToken() (string, error) {
 	if tok == "" {
 		return "", fmt.Errorf("AI 云原生接口未返回 access_token（请检查华为云登录状态）")
 	}
+	exp := parseJWTExpiry(tok)
+	if exp.IsZero() {
+		exp = time.Now().Add(45 * time.Minute)
+	} else {
+		exp = exp.Add(-5 * time.Minute)
+	}
+	if exp.After(time.Now()) {
+		slot.cached = aidevCachedToken{token: tok, expiresAt: exp}
+	}
 	return tok, nil
+}
+
+var aidevRetryDelay = 1500 * time.Millisecond
+
+func aidevIsRetryableCall(st int, err error, retry401 bool) bool {
+	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && (ne.Timeout() || ne.Temporary()) {
+			return true
+		}
+		low := strings.ToLower(err.Error())
+		return strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded")
+	}
+	if st == http.StatusBadGateway || st == http.StatusServiceUnavailable || st == http.StatusGatewayTimeout {
+		return true
+	}
+	return retry401 && st == http.StatusUnauthorized
 }
 
 func (c *aidevClient) callBearer(path, method, bearer string, body any) (int, []byte, error) {
@@ -75,15 +181,15 @@ func (c *aidevClient) callBearer(path, method, bearer string, body any) (int, []
 		}
 		rd = strings.NewReader(string(raw))
 	}
-	req, err := http.NewRequest(method, aidevBase+path, rd)
+	req, err := http.NewRequest(method, aidevEndpointBase+path, rd)
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("User-Agent", c.ua)
 	req.Header.Set("Cookie", c.cookie)
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Referer", aidevBase+"/")
-	req.Header.Set("Origin", aidevBase)
+	req.Header.Set("Referer", aidevEndpointBase+"/")
+	req.Header.Set("Origin", aidevEndpointBase)
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
@@ -97,6 +203,34 @@ func (c *aidevClient) callBearer(path, method, bearer string, body any) (int, []
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, raw, err
+}
+
+// callBearerResilient retries transient 5xx/timeout and post-eui-session 401
+// (aidevbp occasionally rejects a freshly issued JWT for 1-2s due to replica/cache lag).
+func (c *aidevClient) callBearerResilient(path, method, tok string, body any) (int, []byte, string, error) {
+	activeTok := tok
+	var st int
+	var raw []byte
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		st, raw, err = c.callBearer(path, method, activeTok, body)
+		if !aidevIsRetryableCall(st, err, true) || attempt == 2 {
+			return st, raw, activeTok, err
+		}
+		if aidevRetryDelay > 0 {
+			time.Sleep(aidevRetryDelay)
+		}
+		// 第 2 次仍返回 401 时，强制刷新 eui-session 换新 token 再试一次
+		if err == nil && st == http.StatusUnauthorized && attempt == 1 {
+			if freshTok, terr := c.accessTokenForce(); terr == nil && freshTok != "" {
+				activeTok = freshTok
+				if aidevRetryDelay > 0 {
+					time.Sleep(aidevRetryDelay / 2)
+				}
+			}
+		}
+	}
+	return st, raw, activeTok, err
 }
 
 // AidevBindStatus 查询 AI 云原生实践中心（aidevbp）的 GitCode 绑定状态。
@@ -117,17 +251,23 @@ func AidevBindStatusTimeout(sess *huawei.Session, timeout time.Duration) (bool, 
 	if err != nil {
 		return false, "", err
 	}
-	return c.bindingStatus(tok)
+	bound, gitUser, _, err := c.bindingStatusWithToken(tok)
+	return bound, gitUser, err
 }
 
 // bindingStatus reuses the current session token within one operation.
 func (c *aidevClient) bindingStatus(tok string) (bool, string, error) {
-	st, raw, err := c.callBearer("/api/v1/growth/gitcode/binding", http.MethodGet, tok, nil)
+	bound, gitUser, _, err := c.bindingStatusWithToken(tok)
+	return bound, gitUser, err
+}
+
+func (c *aidevClient) bindingStatusWithToken(tok string) (bool, string, string, error) {
+	st, raw, activeTok, err := c.callBearerResilient("/api/v1/growth/gitcode/binding", http.MethodGet, tok, nil)
 	if err != nil {
-		return false, "", formatAidevCallErr("查询 AI 云原生绑定状态失败", err)
+		return false, "", activeTok, formatAidevCallErr("查询 AI 云原生绑定状态失败", err)
 	}
 	if st != http.StatusOK {
-		return false, "", formatAidevStatusErr("AI 云原生绑定接口返回", st, raw)
+		return false, "", activeTok, formatAidevStatusErr("AI 云原生绑定接口返回", st, raw)
 	}
 	var resp struct {
 		Bound   bool `json:"bound"`
@@ -142,14 +282,14 @@ func (c *aidevClient) bindingStatus(tok string) (bool, string, error) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return false, "", fmt.Errorf("解析 AI 云原生绑定状态失败: %w", err)
+		return false, "", activeTok, fmt.Errorf("解析 AI 云原生绑定状态失败: %w", err)
 	}
 	bound := resp.Data.Bound || resp.Bound
 	gitUser := strings.TrimSpace(resp.Data.Binding.GitCodeUsername)
 	if gitUser == "" {
 		gitUser = strings.TrimSpace(resp.Binding.GitCodeUsername)
 	}
-	return bound, gitUser, nil
+	return bound, gitUser, activeTok, nil
 }
 
 // AidevBindGitCode 通过 GitCode OAuth 自动完成 AI 云原生实践中心（aidevbp）的绑定。
@@ -163,7 +303,7 @@ func AidevBindGitCode(sess *huawei.Session, stateDir string, headless bool) (map
 		return nil, err
 	}
 
-	bound, gitUser, berr := c.bindingStatus(tok)
+	bound, gitUser, tok, berr := c.bindingStatusWithToken(tok)
 	if berr != nil {
 		return nil, fmt.Errorf("绑定前核对失败，未发起重复授权: %w", berr)
 	}
@@ -176,7 +316,7 @@ func AidevBindGitCode(sess *huawei.Session, stateDir string, headless bool) (map
 		}, nil
 	}
 
-	st, raw, err := c.callBearer("/api/v1/growth/gitcode/authorize", http.MethodPost, tok, map[string]any{})
+	st, raw, tok, err := c.callBearerResilient("/api/v1/growth/gitcode/authorize", http.MethodPost, tok, map[string]any{})
 	if err != nil {
 		return nil, formatAidevCallErr("获取 AI 云原生授权地址失败", err)
 	}
@@ -214,7 +354,7 @@ func AidevBindGitCode(sess *huawei.Session, stateDir string, headless bool) (map
 		}, nil
 	}
 
-	st, raw, err = c.callBearer("/api/v1/growth/gitcode/callback", http.MethodPost, tok, map[string]any{
+	st, raw, tok, err = c.callBearerResilient("/api/v1/growth/gitcode/callback", http.MethodPost, tok, map[string]any{
 		"code":  oauthRes.Code,
 		"state": oauthRes.State,
 	})
@@ -225,7 +365,7 @@ func AidevBindGitCode(sess *huawei.Session, stateDir string, headless bool) (map
 		return nil, formatAidevStatusErr("提交 AI 云原生绑定失败", st, raw)
 	}
 
-	bound, gitUser, berr = c.bindingStatus(tok)
+	bound, gitUser, _, berr = c.bindingStatusWithToken(tok)
 	if berr != nil {
 		return map[string]any{
 			"ok":  false,
