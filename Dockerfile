@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# ======================== Stage 1: Go Static Build ========================
-FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS builder
+# ======================== Stage 1: Go Dependency Base ========================
+FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS go-deps
 
 ARG GOPROXY=https://proxy.golang.org,direct
 # Redeclare BuildKit platform args without defaults. A default of amd64 would
@@ -19,17 +19,28 @@ COPY go.mod go.sum ./
 COPY third_party ./third_party
 RUN go mod download
 
+
+# ======================== Stage 2: Isolated Driver Installer ========================
+# Only depends on go.mod/third_party/cmd/install-driver so app code changes never
+# invalidate the ~100MB playwright-driver layer in the runtime image.
+FROM go-deps AS driver-builder
+COPY cmd/install-driver ./cmd/install-driver
+RUN go build -trimpath -ldflags="-s -w" -o /out/install-driver ./cmd/install-driver
+
+
+# ======================== Stage 3: CloudGrow App Build ========================
+FROM go-deps AS builder
 COPY cmd ./cmd
 COPY internal ./internal
 RUN go build -trimpath -ldflags="-s -w" -o /out/cloudgrow ./cmd/cloudgrow
 
 
-# ======================== Stage 2: Runtime (Chromium + noVNC) ========================
+# ======================== Stage 4: Runtime (Chromium + noVNC) ========================
+# Layers are ordered from least-frequently changed to most-frequently changed so
+# version upgrades only pull the final ~12MB cloudgrow binary layer.
 FROM debian:bookworm-slim AS runtime
 
 ARG USE_CN_MIRROR=0
-ARG PLAYWRIGHT_GO_NPM_REGISTRY=
-ARG NODE_MIRROR=
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Shanghai \
@@ -40,6 +51,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     CHROME_PATH=/usr/bin/chromium \
     PLAYWRIGHT_DRIVER_PATH=/app/third_party/playwright-driver
 
+# 1) 基础浏览器与虚拟桌面层（~500MB，几乎不变；内置 tini 回收 Chromium 僵尸进程）
 RUN set -eux; \
     if [ "${USE_CN_MIRROR}" = "1" ]; then \
       sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources; \
@@ -51,6 +63,7 @@ RUN set -eux; \
       curl \
       bash \
       procps \
+      tini \
       chromium \
       fonts-noto-cjk \
       xvfb \
@@ -64,28 +77,27 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-# 单独安装轻量 tini 作为 PID 1，自动回收容器内退出的 Chromium 僵尸子进程（仅 ~250KB，复用上方缓存层）
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends tini; \
-    apt-get clean; \
-    rm -rf /var/lib/apt/lists/*
-COPY --from=builder /out/cloudgrow /app/cloudgrow
-COPY docker-entrypoint.sh /app/docker-entrypoint.sh
-COPY scripts/verify_container_arch.sh /app/verify_container_arch.sh
-RUN chmod +x /app/cloudgrow /app/docker-entrypoint.sh /app/verify_container_arch.sh \
-    && /app/verify_container_arch.sh /app/cloudgrow
 
-# 预装与当前 playwright-go 精确匹配的 Linux playwright-driver（容器启动零下载）
-RUN set -eux; \
+# 2) Playwright 驱动层（~100MB，仅升级 playwright-go 时变化，改业务代码或脚本不失效）
+ARG PLAYWRIGHT_GO_NPM_REGISTRY=
+ARG NODE_MIRROR=
+RUN --mount=type=bind,from=driver-builder,source=/out/install-driver,target=/tmp/install-driver \
+    set -eux; \
     if [ "${USE_CN_MIRROR}" = "1" ]; then \
       export PLAYWRIGHT_GO_NPM_REGISTRY="${PLAYWRIGHT_GO_NPM_REGISTRY:-https://registry.npmmirror.com}"; \
       export NODE_MIRROR="${NODE_MIRROR:-https://npmmirror.com/mirrors/node}"; \
     fi; \
-    /app/cloudgrow install-driver /app/third_party/playwright-driver; \
-    /app/verify_container_arch.sh /app/cloudgrow /app/third_party/playwright-driver/node
+    /tmp/install-driver /app/third_party/playwright-driver
 
+# 3) 启动/校验脚本与数据目录（几 KB）
+COPY --chmod=755 docker-entrypoint.sh /app/docker-entrypoint.sh
+COPY --chmod=755 scripts/verify_container_arch.sh /app/verify_container_arch.sh
 RUN mkdir -p /data
+
+# 4) 最后一层：主程序二进制（~12MB，直接带 755 权限避免 chmod copy-up 翻倍体积，后续升级仅拉此层）
+COPY --chmod=755 --from=builder /out/cloudgrow /app/cloudgrow
+RUN /app/verify_container_arch.sh /app/cloudgrow /app/third_party/playwright-driver/node
+
 VOLUME ["/data"]
 EXPOSE 8899
 
