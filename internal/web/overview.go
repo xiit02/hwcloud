@@ -604,7 +604,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"app": map[string]any{
 			"name":                   "CloudGrow",
-			"version":                "3.2.6",
+			"version":                "3.2.7",
 			"platform":               runtime.GOOS + "/" + runtime.GOARCH,
 			"home":                   config.Root(),
 			"tray_mode":              trayOn,

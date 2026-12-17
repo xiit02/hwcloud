@@ -160,7 +160,7 @@ node --test scripts/tests/*.test.cjs
 维护者可用 Python 3 预览发布说明：
 
 ```bash
-python scripts/release_notes.py --tag v3.2.6 --repo xiit02/hwcloud --output release-notes.md
+python scripts/release_notes.py --tag v3.2.7 --repo xiit02/hwcloud --output release-notes.md
 ```
 
 ---

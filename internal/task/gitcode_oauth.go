@@ -131,12 +131,13 @@ func runGitCodeOAuthAuthorize(stateDir, authorizeURL string, headless bool) (*gi
 		recordCallback(r.URL())
 	})
 
+	var gotoResp playwright.Response
 	var gotoErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			time.Sleep(time.Duration(attempt) * 2 * time.Second)
 		}
-		_, gotoErr = page.Goto(authorizeURL, playwright.PageGotoOptions{
+		gotoResp, gotoErr = page.Goto(authorizeURL, playwright.PageGotoOptions{
 			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 			Timeout:   playwright.Float(60000),
 		})
@@ -150,6 +151,11 @@ func runGitCodeOAuthAuthorize(stateDir, authorizeURL string, headless bool) (*gi
 	}
 	if gotoErr != nil {
 		return nil, fmt.Errorf("打开 GitCode 授权页失败: %w", gotoErr)
+	}
+	if !hasCode() {
+		if wafErr := checkGitCodeWAFBlock(gotoResp, page); wafErr != nil {
+			return nil, wafErr
+		}
 	}
 
 	// 统一快轮询：不再先盲等 6 秒再找按钮；按钮一渲染就立刻点击，拿到 code 后立刻收尾。

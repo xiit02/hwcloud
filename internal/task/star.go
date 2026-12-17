@@ -55,9 +55,10 @@ func StarRepo(dryRun bool) (map[string]any, error) {
 	}
 
 	// 先访问首页，让前端用 refresh_token 换新 access_token（带瞬时断连重试）
+	var homeResp playwright.Response
 	var homeErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		if _, homeErr = page.Goto("https://gitcode.com", playwright.PageGotoOptions{
+		if homeResp, homeErr = page.Goto("https://gitcode.com", playwright.PageGotoOptions{
 			WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 			Timeout:   playwright.Float(60000),
 		}); homeErr == nil {
@@ -67,6 +68,9 @@ func StarRepo(dryRun bool) (map[string]any, error) {
 	}
 	if homeErr != nil {
 		return nil, homeErr
+	}
+	if wafErr := checkGitCodeWAFBlock(homeResp, page); wafErr != nil {
+		return nil, wafErr
 	}
 	page.WaitForTimeout(6000)
 	dismissGitcodeGuide(page)

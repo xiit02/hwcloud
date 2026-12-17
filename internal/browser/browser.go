@@ -64,17 +64,70 @@ func defaultBrowserArgs() []string {
 	if runtime.GOOS == "linux" {
 		// Linux / Docker 容器常以 root、小 /dev/shm 且无硬件 GPU 的 Xvfb 运行：
 		// 关闭沙箱、禁用 /dev/shm 与 GPU 合成，避免虚拟桌面出现大块白屏或启动卡顿。
+		// 注：已传 --no-sandbox，无需再传已废弃且会弹警告条的 --disable-gpu-sandbox。
 		args = append(args,
 			"--no-sandbox",
 			"--disable-setuid-sandbox",
 			"--disable-dev-shm-usage",
 			"--disable-gpu",
-			"--disable-gpu-sandbox",
+			"--lang=zh-CN",
 			"--window-size=1280,820",
 			"--window-position=40,20",
 		)
 	}
 	return args
+}
+
+func defaultIgnoreBrowserArgs() []string {
+	return []string{"--enable-automation"}
+}
+
+func extractChromeMajor(version string) string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return "141"
+	}
+	if i := strings.IndexByte(v, '.'); i > 0 {
+		v = v[:i]
+	}
+	if len(v) < 2 || len(v) > 4 {
+		return "141"
+	}
+	for _, r := range v {
+		if r < '0' || r > '9' {
+			return "141"
+		}
+	}
+	return v
+}
+
+// buildPlatformChromeUA 生成与当前操作系统及真实 Chromium 主版本号一致的非无头 Chrome UA，
+// 避免在 Linux Docker 中伪造 Windows/固定旧版 UA 导致华为云 WAF 418 拦截。
+func buildPlatformChromeUA(goos, browserVersion string) string {
+	major := extractChromeMajor(browserVersion)
+	platform := "Windows NT 10.0; Win64; x64"
+	switch goos {
+	case "linux":
+		// Chromium UA Reduction 规范下 Linux（含 arm64）统一上报 X11; Linux x86_64
+		platform = "X11; Linux x86_64"
+	case "darwin":
+		platform = "Macintosh; Intel Mac OS X 10_15_7"
+	}
+	return "Mozilla/5.0 (" + platform + ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + major + ".0.0.0 Safari/537.36"
+}
+
+// resolveContextUA 决定浏览器上下文的 User-Agent：
+//   - 显式传入 ua（如华为云必须复用的登录 UA）：原样保留；
+//   - 未指定 ua 且有头运行：返回 ""（不覆盖 UA），让 Chromium 输出 100% 真实的原生 UA 与 Client Hints；
+//   - 未指定 ua 且无头运行：按当前 OS 和真实 Chromium 主版本号拼出非 HeadlessChrome UA。
+func resolveContextUA(requestedUA string, headless bool, browserVersion string) string {
+	if trimmed := strings.TrimSpace(requestedUA); trimmed != "" {
+		return trimmed
+	}
+	if !headless {
+		return ""
+	}
+	return buildPlatformChromeUA(runtime.GOOS, browserVersion)
 }
 
 func fileExistsNonDir(p string) bool {
@@ -288,8 +341,9 @@ func findSystemBrowser() (string, string) {
 func Launch(pw *playwright.Playwright, headless bool) (playwright.Browser, error) {
 	ReapOrphanBrowsers() // 见 reap.go
 	opts := playwright.BrowserTypeLaunchOptions{
-		Headless: playwright.Bool(headless),
-		Args:     defaultBrowserArgs(),
+		Headless:          playwright.Bool(headless),
+		Args:              defaultBrowserArgs(),
+		IgnoreDefaultArgs: defaultIgnoreBrowserArgs(),
 	}
 	if execPath, channel := findSystemBrowser(); execPath != "" {
 		opts.ExecutablePath = playwright.String(execPath)
@@ -331,11 +385,10 @@ func LaunchPersistent(pw *playwright.Playwright, dir string, headless bool) (pla
 
 // LaunchPersistentUA 同 LaunchPersistent，但由调用方指定 UA。
 //
-// 为什么需要它：config.UserAgent() 读的是华为云登录时记下的 UA（Firefox），
-// 而这里启动的是 Chromium。UA 说自己是 Firefox、实际却是 Chromium 的
-// TLS/JA3 和 JS 指纹，GitCode 的 WAF 会直接判为伪造请求并返回 418
-// （"Sorry, your request has been intercepted..."）。GitCode 必须用
-// 与浏览器一致的 Chrome UA。
+// 传空字符串 "" 时：
+//   - 有头模式不覆盖 UA，让 Chromium 使用自身原生 UA / Client Hints / TLS 指纹，
+//     避免 Linux Docker 下伪造 Windows Chrome 固定版本 UA 触发 GitCode WAF 418；
+//   - 无头模式自动生成与当前 OS 匹配的 Chrome UA（去除 HeadlessChrome）。
 func LaunchPersistentUA(pw *playwright.Playwright, dir string, headless bool, ua string) (playwright.BrowserContext, error) {
 	// 启动前先收一遍超龄的孤儿浏览器。
 	// 详见 reap.go：defer 防不住 kill -9 / OOM，残留的 Chromium
@@ -343,12 +396,15 @@ func LaunchPersistentUA(pw *playwright.Playwright, dir string, headless bool, ua
 	ReapOrphanBrowsers()
 
 	opts := playwright.BrowserTypeLaunchPersistentContextOptions{
-		Headless: playwright.Bool(headless),
-		Viewport: &playwright.Size{Width: 1280, Height: 900},
-		Args:     defaultBrowserArgs(),
-		// 华为云 WAF 按 UA 指纹判定：无头 UA 带 "HeadlessChrome"，会被直接回 404，
-		// 表现为「get-ainfo 拿不到 csrf」从而误判成会话失效。这里统一成本地登录时的 UA。
-		UserAgent: playwright.String(ua),
+		Headless:          playwright.Bool(headless),
+		Viewport:          &playwright.Size{Width: 1280, Height: 900},
+		Args:              defaultBrowserArgs(),
+		IgnoreDefaultArgs: defaultIgnoreBrowserArgs(),
+		Locale:            playwright.String("zh-CN"),
+		TimezoneId:        playwright.String("Asia/Shanghai"),
+	}
+	if resolvedUA := resolveContextUA(ua, headless, ""); resolvedUA != "" {
+		opts.UserAgent = playwright.String(resolvedUA)
 	}
 	if execPath, channel := findSystemBrowser(); execPath != "" {
 		opts.ExecutablePath = playwright.String(execPath)
@@ -417,11 +473,11 @@ func SeedCookies(ctx playwright.BrowserContext, path string) error {
 }
 
 func NewStorageContext(pw *playwright.Playwright, stateFile string, headless bool) (playwright.Browser, playwright.BrowserContext, error) {
-	return NewStorageContextUA(pw, stateFile, headless, config.DefaultUA)
+	return NewStorageContextUA(pw, stateFile, headless, "")
 }
 
 // NewStorageContextUA 同 NewStorageContext，但由调用方指定 UA。
-// 用途见 LaunchPersistentUA：Chromium 必须配 Chrome UA。
+// 传入 "" 时有头模式保留 Chromium 原生 UA，无头模式按当前 OS 与真实 Chromium 主版本号生成非无头 UA。
 func NewStorageContextUA(pw *playwright.Playwright, stateFile string, headless bool, ua string) (playwright.Browser, playwright.BrowserContext, error) {
 	br, err := Launch(pw, headless)
 	if err != nil {
@@ -441,8 +497,12 @@ func NewStorageContextUA(pw *playwright.Playwright, stateFile string, headless b
 	//
 	// 所以这里先探一下文件头：是 '[' 就转成标准格式再传给 Playwright。
 	opts := playwright.BrowserNewContextOptions{
-		Viewport:  &playwright.Size{Width: 1440, Height: 1100},
-		UserAgent: playwright.String(ua),
+		Viewport:   &playwright.Size{Width: 1440, Height: 1100},
+		Locale:     playwright.String("zh-CN"),
+		TimezoneId: playwright.String("Asia/Shanghai"),
+	}
+	if resolvedUA := resolveContextUA(ua, headless, br.Version()); resolvedUA != "" {
+		opts.UserAgent = playwright.String(resolvedUA)
 	}
 
 	if st, ok := normalizeStorageState(stateFile); ok {

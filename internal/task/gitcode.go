@@ -30,8 +30,9 @@ func LoginGitCode(timeoutSec int) (map[string]any, error) {
 	if err := os.MkdirAll(config.GitCodeProfileDir(), 0o755); err != nil {
 		return nil, err
 	}
-	// UA 必须是 Chrome 的（见 LoginGitCodeAuto 的说明），否则 WAF 418。
-	ctx, err := browser.LaunchPersistentUA(pw, config.GitCodeProfileDir(), false, config.DefaultUA)
+	// 有头模式下不覆写 UA，让真实 Chromium 输出原生 UA / Client Hints / TLS 指纹，
+	// 避免 Linux Docker 下伪造 Windows 固定 UA 触发 GitCode 华为云 WAF 418。
+	ctx, err := browser.LaunchPersistentUA(pw, config.GitCodeProfileDir(), false, "")
 	if err != nil {
 		return nil, err
 	}
@@ -46,11 +47,15 @@ func LoginGitCode(timeoutSec int) (map[string]any, error) {
 			return nil, err
 		}
 	}
-	if _, err := page.Goto("https://gitcode.com/login", playwright.PageGotoOptions{
+	resp, err := page.Goto("https://gitcode.com/login", playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateCommit,
 		Timeout:   playwright.Float(60000),
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
+	}
+	if wafErr := checkGitCodeWAFBlock(resp, page); wafErr != nil {
+		return nil, wafErr
 	}
 	fmt.Println("[*] 请登录你已绑定华为云账号的 GitCode 账号（首次使用需先在实践中心完成绑定）。")
 	fmt.Println("[*] 本窗口不会自动刷新或跳转，登录完成后自动保存会话。")
@@ -208,7 +213,7 @@ func createIssueOnceAt(issuesNewURL, title, body, template string, headless, dry
 	}
 	defer pw.Stop()
 
-	br, ctx, err := browser.NewStorageContextUA(pw, state, headless, config.DefaultUA)
+	br, ctx, err := browser.NewStorageContext(pw, state, headless)
 	if err != nil {
 		return nil, err
 	}
@@ -228,11 +233,15 @@ func createIssueOnceAt(issuesNewURL, title, body, template string, headless, dry
 	//   GitCode 前端在页面加载时会自动调
 	//   GET /uc/api/v1/user/oauth/token 刷新，所以先落地首页即可。
 	//   实测：不访问首页直接进新建页 100% 失败；访问首页后立刻成功。
-	if _, err := page.Goto("https://gitcode.com", playwright.PageGotoOptions{
+	homeResp, err := page.Goto("https://gitcode.com", playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(60000),
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
+	}
+	if wafErr := checkGitCodeWAFBlock(homeResp, page); wafErr != nil {
+		return nil, wafErr
 	}
 	page.WaitForTimeout(6000)
 
@@ -912,7 +921,7 @@ func FetchGitCodeUsername() (string, error) {
 		return "", fmt.Errorf("未找到 GitCode 会话，请先登录")
 	}
 
-	br, ctx, err := browser.NewStorageContextUA(pw, state, true, config.DefaultUA)
+	br, ctx, err := browser.NewStorageContext(pw, state, true)
 	if err != nil {
 		return "", err
 	}
@@ -924,11 +933,15 @@ func FetchGitCodeUsername() (string, error) {
 		return "", err
 	}
 
-	if _, err := page.Goto("https://gitcode.com/setting/account", playwright.PageGotoOptions{
+	resp, err := page.Goto("https://gitcode.com/setting/account", playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
 		Timeout:   playwright.Float(45000),
-	}); err != nil {
+	})
+	if err != nil {
 		return "", err
+	}
+	if wafErr := checkGitCodeWAFBlock(resp, page); wafErr != nil {
+		return "", wafErr
 	}
 	// 页面是 Vue 应用，@用户名要等 JS 渲染
 	for i := 0; i < 20; i++ {
@@ -1018,10 +1031,10 @@ func loginGitCodeAuto(account, password string, timeoutSec int, verifyFresh bool
 	}
 	// headless=false：GitCode 对无头浏览器风控更严，有头更容易过。
 	//
-	// UA 必须显式给 Chrome 的：config.UserAgent() 返回的是华为云登录时
-	// 记下的 Firefox UA，套在 Chromium 上会 UA 与指纹不一致，
-	// GitCode WAF 直接返回 418 "request has been intercepted"。
-	ctx, err := browser.LaunchPersistentUA(pw, profileDir, false, config.DefaultUA)
+	// 传 "" 不覆写 UA：让真实 Chromium 输出与自身 OS、版本号、Client Hints 和
+	// TLS 指纹 100% 一致的原生 Chrome UA，避免在 Linux Docker 下伪造 Windows UA
+	// 触发 GitCode 华为云 WAF 418（"request has been intercepted"）。
+	ctx, err := browser.LaunchPersistentUA(pw, profileDir, false, "")
 	if err != nil {
 		return nil, err
 	}
@@ -1038,9 +1051,10 @@ func loginGitCodeAuto(account, password string, timeoutSec int, verifyFresh bool
 
 	// 海外服务器加载 GitCode 国内静态脚本可能较慢：先按 commit 放行并给足 60 秒，
 	// 失败时自动重试一次，再由下方轮询等待 Vue 登录标签渲染完成。
+	var gotoResp playwright.Response
 	var gotoErr error
 	for attempt := 1; attempt <= 2; attempt++ {
-		if _, gotoErr = page.Goto("https://gitcode.com/login", playwright.PageGotoOptions{
+		if gotoResp, gotoErr = page.Goto("https://gitcode.com/login", playwright.PageGotoOptions{
 			WaitUntil: playwright.WaitUntilStateCommit,
 			Timeout:   playwright.Float(60000),
 		}); gotoErr == nil {
@@ -1054,6 +1068,9 @@ func loginGitCodeAuto(account, password string, timeoutSec int, verifyFresh bool
 	if gotoErr != nil {
 		return nil, gotoErr
 	}
+	if wafErr := checkGitCodeWAFBlock(gotoResp, page); wafErr != nil {
+		return nil, wafErr
+	}
 	// 页面是 Vue 应用，DOM 里 login-tab 要等 JS 渲染完才出现，最多等待 20 秒。
 	// 若复用持久化 Profile 时账号其实已处于登录态，/login 会直接跳回首页（没有 .login-tab），
 	// 此时直接保存最新 storage_state 即可，避免误报「找不到密码登录入口」。
@@ -1061,6 +1078,11 @@ func loginGitCodeAuto(account, password string, timeoutSec int, verifyFresh bool
 	for i := 0; i < 40; i++ {
 		if n, err := page.Locator(".login-tab").Count(); err == nil && n > 0 {
 			break
+		}
+		if i == 4 {
+			if wafErr := checkGitCodeWAFBlockPage(page); wafErr != nil {
+				return nil, wafErr
+			}
 		}
 		if !verifyFresh {
 			curU := strings.ToLower(page.URL())
@@ -1148,6 +1170,9 @@ func loginGitCodeAuto(account, password string, timeoutSec int, verifyFresh bool
 		}
 	}
 	if !switched {
+		if wafErr := checkGitCodeWAFBlockPage(page); wafErr != nil {
+			return nil, wafErr
+		}
 		// 打印现场，方便判断是改版还是没渲染完
 		if dump, derr := page.Evaluate(`() => {
 			const tabs = Array.from(document.querySelectorAll('.login-tab'))
